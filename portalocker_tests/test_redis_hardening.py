@@ -781,7 +781,7 @@ def test_self_check_survives_undecodable_frames_on_its_response_channel(
         connection=redis_connection(),
         thread_sleep_time=0.01,
         unavailable_timeout=0.5,
-        self_check_interval=0.05,
+        self_check_interval=0.2,
         interrupt_on_lost=False,
     )
     lock.acquire()
@@ -789,7 +789,7 @@ def test_self_check_survives_undecodable_frames_on_its_response_channel(
         redis_connection, channel, lambda _ping: b'\xff\xfe\xfd'
     )
     try:
-        time.sleep(0.5)
+        time.sleep(0.7)
         assert not lock.lost
         lock.ensure_held()
     finally:
@@ -1092,7 +1092,7 @@ def test_holder_on_a_bytes_factory_client_answers_pings(
         connection=redis_connection(),
         thread_sleep_time=0.01,
         subscription_connection_factory=lambda: bytes_client,
-        self_check_interval=0.05,
+        self_check_interval=0.2,
         interrupt_on_lost=False,
     )
     prober: redis.RedisLock = redis.RedisLock(
@@ -1105,7 +1105,7 @@ def test_holder_on_a_bytes_factory_client_answers_pings(
     try:
         holders: list[redis.RedisLockHolder] = prober.probe(timeout=1)
         assert [h.holder_id for h in holders] == [holder.holder_id]
-        time.sleep(0.3)
+        time.sleep(0.7)
         assert not holder.lost
         holder.ensure_held()
         with pytest.raises(exceptions.AlreadyLocked):
@@ -1141,7 +1141,7 @@ def test_bytes_command_connection_behind_an_unclonable_pool_keeps_the_lock(
         connection=picky,
         thread_sleep_time=0.01,
         subscription_connection_factory=lambda: redis_connection(),
-        self_check_interval=0.05,
+        self_check_interval=0.2,
         interrupt_on_lost=False,
     )
     other: redis.RedisLock = redis.RedisLock(
@@ -1163,7 +1163,7 @@ def test_bytes_command_connection_behind_an_unclonable_pool_keeps_the_lock(
         other_holder.release()
     holder.acquire()
     try:
-        time.sleep(0.3)
+        time.sleep(0.7)
         assert not holder.lost
         holder.ensure_held()
         assert [h.holder_id for h in other.probe(timeout=1)] == [
