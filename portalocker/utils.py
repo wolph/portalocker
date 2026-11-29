@@ -633,9 +633,11 @@ def open_atomic(
             raise
     finally:
         # Still open after a POSIX publication, successful or not. The
-        # failed body and the Windows publication closed it already.
-        if sync_fd != -1:  # pragma: not-posix
-            os.close(sync_fd)
+        # failed body and the Windows publication closed it already, so
+        # on POSIX the false branch is only taken while an exception
+        # propagates and on Windows the true branch is never taken.
+        if sync_fd != -1:  # pragma: no branch
+            os.close(sync_fd)  # pragma: not-posix
 
     with contextlib.suppress(Exception):
         os.remove(temp_name)
@@ -1173,7 +1175,7 @@ def _chain_release_error(
         depth += 1
     exc_value.__context__ = release_error
     with contextlib.suppress(Exception):
-        exc_value.add_note(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        exc_value.add_note(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             'portalocker release failed; see exception context',
         )
 
@@ -2984,7 +2986,7 @@ class PidFileLock(TemporaryFileLock):
 
     # `PidFileLock` deliberately breaks the `Lock.__enter__` contract: it
     # reports the competing PID instead of returning a filehandle.
-    def __enter__(self) -> int | None:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    def __enter__(self) -> int | None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Acquire the lock, reporting the competing PID on failure.
 
         Deliberately breaks the `Lock.__enter__` contract: instead of
