@@ -3358,15 +3358,26 @@ class _PidFileLockFailClosedContext(
 
 
 def _slot_names(cls: type) -> list[str]:
-    """Return every ``__slots__`` name declared along the MRO of ``cls``."""
+    """Return the storage name of every ``__slots__`` entry along the MRO.
+
+    A private slot (``__value``) is stored under the name Python mangled
+    for its declaring class (``_Semaphore__value``), so that is the name
+    returned, the same list ``copyreg._slotnames`` builds for pickling.
+    The ``__dict__`` and ``__weakref__`` pseudo slots are skipped.
+    """
     names: list[str] = []
     for klass in cls.__mro__:
         slots: str | typing.Iterable[str] = klass.__dict__.get('__slots__', ())
         if isinstance(slots, str):
             slots = (slots,)
-        names.extend(
-            name for name in slots if name not in {'__dict__', '__weakref__'}
-        )
+        for name in slots:
+            if name in {'__dict__', '__weakref__'}:
+                continue
+            if name.startswith('__') and not name.endswith('__'):
+                class_name = klass.__name__.lstrip('_')
+                if class_name:
+                    name = f'_{class_name}{name}'
+            names.append(name)
     return names
 
 
@@ -3561,9 +3572,13 @@ class BoundedSemaphore(LockBase['Lock | None']):
     def __getstate__(self) -> dict[str, typing.Any]:
         """Return configuration for transferring an unheld semaphore.
 
-        The local thread lock is recreated by the recipient. A held slot
-        cannot be transferred: its open filehandle and ownership belong
-        to the instance that acquired it.
+        The state is one flat dictionary with the slot values of a
+        slotted subclass merged in, not the ``(dictionary, slot values)``
+        pair ``object.__getstate__`` builds, so a subclass that calls
+        ``super().__getstate__()`` gets a dictionary. The local thread
+        lock is recreated by the recipient. A held slot cannot be
+        transferred: its open filehandle and ownership belong to the
+        instance that acquired it.
 
         Raises:
             TypeError: This semaphore currently holds a slot.
@@ -3586,13 +3601,25 @@ class BoundedSemaphore(LockBase['Lock | None']):
                     state[name] = getattr(self, name)
             return state
 
-    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+    def __setstate__(self, state: typing.Any) -> None:
         """Restore configuration with process-local synchronization.
 
         Args:
-            state: The unheld configuration returned by `__getstate__`.
+            state: The unheld configuration returned by `__getstate__`: a
+                flat dictionary, or the ``(dictionary, slot values)`` pair
+                ``object.__getstate__`` builds for a slotted class, which
+                a subclass with its own ``__getstate__`` may hand back as
+                it could before 4.4.2 grew this method.
         """
-        for name, value in state.items():
+        restored: dict[str, typing.Any]
+        if isinstance(state, tuple):
+            pair: tuple[typing.Any, typing.Any] = typing.cast(
+                'tuple[typing.Any, typing.Any]', state
+            )
+            restored = {**(pair[0] or {}), **(pair[1] or {})}
+        else:
+            restored = state
+        for name, value in restored.items():
             setattr(self, name, value)
         self._state_lock = threading.RLock()
         _live_locks.add(self)
