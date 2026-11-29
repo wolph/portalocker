@@ -229,6 +229,21 @@ def test_read_pid_returns_none_for_fifo_without_blocking(
     assert lock.read_pid() is None
 
 
+def test_read_pid_returns_none_for_a_device() -> None:
+    """A device at the pid path is refused before anything is read.
+
+    The null device is the one non-regular file that opens on Windows
+    as well, so this pins the regular-file check on every platform.
+    """
+    lock: portalocker.PidFileLock = portalocker.PidFileLock(os.devnull)
+
+    pid, error = lock._read_pid()
+
+    assert pid is None
+    assert isinstance(error, OSError)
+    assert error.errno == errno.EINVAL
+
+
 @posix_only
 def test_read_pid_returns_none_for_symlink(tmp_path: pathlib.Path) -> None:
     """A symlink at the pid path is not followed."""
@@ -311,6 +326,39 @@ def test_write_pid_leaves_no_predictable_temp_file(
     )
     assert not list(tmp_path.glob('*.tmp'))
     assert not list(tmp_path.glob('.portalocker.*'))
+
+
+@posix_only
+@pytest.mark.parametrize('planted_at', ['predictable-temp', 'pid-path'])
+def test_write_pid_never_writes_through_a_planted_symlink(
+    tmp_path: pathlib.Path,
+    planted_at: str,
+) -> None:
+    """A symlink at a name the pid write is known to use is not followed.
+
+    Two names were written through before: ``<filename>.<pid>.tmp``
+    from 4.2.0 on, and the pid path itself up to 4.1.0. The acquire
+    succeeds, the pid file is a regular file holding this pid, and the
+    symlink target keeps its content.
+    """
+    pid_path: pathlib.Path = tmp_path / 'daemon.pid'
+    target: pathlib.Path = tmp_path / 'target.txt'
+    target.write_text('precious')
+    planted: pathlib.Path = pid_path
+    if planted_at == 'predictable-temp':
+        planted = tmp_path / f'daemon.pid.{os.getpid()}.tmp'
+    planted.symlink_to(target)
+    lock: portalocker.PidFileLock = portalocker.PidFileLock(pid_path)
+
+    lock.acquire()
+    try:
+        assert not pid_path.is_symlink()
+        assert pid_path.read_text() == str(os.getpid())
+        assert target.read_text() == 'precious'
+    finally:
+        lock.release()
+
+    assert target.read_text() == 'precious'
 
 
 @posix_only

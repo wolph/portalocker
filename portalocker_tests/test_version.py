@@ -214,6 +214,19 @@ def test_read_prefix_returns_none_for_a_directory(tmp_path: Path) -> None:
     assert about._read_prefix(tmp_path, 10) is None
 
 
+def test_read_prefix_returns_none_for_a_device() -> None:
+    """A device opens on every platform and still reads as nothing.
+
+    Windows refuses to open a directory, so the directory test above
+    never reaches the regular-file check there. The null device does.
+    """
+    import os
+
+    import portalocker.__about__ as about
+
+    assert about._read_prefix(Path(os.devnull), 10) is None
+
+
 def test_read_prefix_returns_none_when_the_read_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

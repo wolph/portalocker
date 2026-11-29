@@ -12,6 +12,7 @@ import typing
 import pytest
 
 import portalocker
+from portalocker import utils
 
 
 @pytest.mark.parametrize('absolute', [False, True])
@@ -814,3 +815,98 @@ def test_open_atomic_keeps_a_descriptor_on_the_inode_while_publishing(
 
     assert pinned == [True]
     assert destination.read_bytes() == b'payload'
+
+
+def _refuse_remove_of_open_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``os.remove`` refuse a file this process still has open.
+
+    That is what Windows does, and POSIX does not, so this is the only
+    way to see a descriptor that outlives the cleanup on a POSIX run.
+    """
+    real_remove: typing.Callable[..., None] = os.remove
+
+    def remove(path: str, *args: typing.Any, **kwargs: typing.Any) -> None:
+        target: os.stat_result = os.stat(path)
+        for name in os.listdir('/dev/fd'):
+            try:
+                entry: os.stat_result = os.fstat(int(name))
+            except OSError:
+                # The descriptor `os.listdir` used for the listing itself.
+                continue
+            if os.path.samestat(entry, target):
+                raise PermissionError(
+                    errno.EACCES,
+                    'The process cannot access the file because it is '
+                    'being used by another process',
+                    path,
+                )
+        real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'remove', remove)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='emulates Windows on POSIX')
+@pytest.mark.parametrize('body_error', [RuntimeError, KeyboardInterrupt])
+def test_open_atomic_closes_every_descriptor_before_failure_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body_error: type[BaseException],
+) -> None:
+    """A failing body leaves no descriptor open when the file is removed.
+
+    Windows refuses to remove a file that is still open, and the
+    cleanup suppresses that refusal, so a descriptor kept past the body
+    leaks the temporary file there without any error.
+    """
+    _refuse_remove_of_open_file(monkeypatch)
+    target: pathlib.Path = tmp_path / 'destination.bin'
+
+    with (
+        pytest.raises(body_error),
+        portalocker.open_atomic(target) as file_handle,
+    ):
+        temporary: typing.BinaryIO = typing.cast(typing.BinaryIO, file_handle)
+        temporary.write(b'partial payload')
+        raise body_error
+
+    assert not target.exists()
+    assert not any(tmp_path.iterdir()), 'body failure leaked a temp file'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='emulates Windows on POSIX')
+def test_open_atomic_removes_published_temporary_file_when_open_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The temporary name is removed after a successful publication too."""
+    _refuse_remove_of_open_file(monkeypatch)
+    target: pathlib.Path = tmp_path / 'destination.bin'
+
+    with portalocker.open_atomic(target) as file_handle:
+        typing.cast(typing.BinaryIO, file_handle).write(b'payload')
+
+    assert target.read_bytes() == b'payload'
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_require_written_inode_refuses_another_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A name that resolves to a different inode is stale, not existing.
+
+    Windows cannot unlink an open file, so the swap tests above are
+    POSIX only. The check itself runs before the Windows rename too,
+    which is why it is pinned here without a swap.
+    """
+    written_path: pathlib.Path = tmp_path / 'written.bin'
+    other_path: pathlib.Path = tmp_path / 'other.bin'
+    written_path.write_bytes(b'written')
+    other_path.write_bytes(b'other')
+    written: os.stat_result = os.stat(written_path)
+
+    utils._require_written_inode(str(written_path), written)
+    with pytest.raises(OSError) as info:
+        utils._require_written_inode(str(other_path), written)
+
+    assert not isinstance(info.value, FileExistsError)
+    assert info.value.errno == utils._STALE_ERRNO

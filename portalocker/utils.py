@@ -212,7 +212,11 @@ def _read_regular_file_bounded(filename: str, limit: int) -> bytes:
         os.close(fd)
 
 
-def _verify_lock_descriptor(fd: int, path: str, nonblock: int) -> None:
+def _verify_lock_descriptor(  # pragma: not-posix
+    fd: int,
+    path: str,
+    nonblock: int,
+) -> None:
     """Check that ``fd`` names a regular, singly linked file, or raise.
 
     Args:
@@ -605,15 +609,21 @@ def open_atomic(
         except BaseException:
             # The caller's body (or the flush) failed: there is no
             # complete payload worth keeping, so remove the temporary
-            # file instead of leaking one per failed attempt.
+            # file instead of leaking one per failed attempt. Nothing is
+            # published from here, so the inode needs no pinning, and
+            # Windows refuses to remove a file that is still open: both
+            # descriptors go first.
             with contextlib.suppress(Exception):
                 temp_fh.close()
+            with contextlib.suppress(OSError):
+                os.close(sync_fd)
+            sync_fd = -1
             with contextlib.suppress(Exception):
                 os.remove(temp_name)
             raise
-        if os.name == 'nt':  # pragma: not-nt
-            os.close(sync_fd)
-            sync_fd = -1
+        if os.name == 'nt':  # pragma: no branch - platform constant
+            os.close(sync_fd)  # pragma: not-nt
+            sync_fd = -1  # pragma: not-nt
         try:
             _publish_exclusive(temp_name, path, written)
         except Exception as error:
@@ -622,9 +632,9 @@ def open_atomic(
             _annotate_preserved_payload(error, temp_name)
             raise
     finally:
-        # Only Windows closed it early, so the false branch is not
-        # reachable on POSIX.
-        if sync_fd != -1:  # pragma: no branch - platform constant
+        # Still open after a POSIX publication, successful or not. The
+        # failed body and the Windows publication closed it already.
+        if sync_fd != -1:  # pragma: not-posix
             os.close(sync_fd)
 
     with contextlib.suppress(Exception):
@@ -1790,7 +1800,10 @@ class Lock(LockBase[IOT]):
         open_kwargs: dict[str, typing.Any] = self.file_open_kwargs
         # ``opener=None`` is the builtin default, not a custom opener.
         if os.name == 'posix' and open_kwargs.get('opener') is None:
-            open_kwargs = {**open_kwargs, 'opener': _guarded_opener}
+            open_kwargs = {  # pragma: not-posix
+                **open_kwargs,
+                'opener': _guarded_opener,
+            }
         return typing.cast(
             'IOT',
             open(  # noqa: SIM115
@@ -3393,7 +3406,8 @@ def _default_semaphore_directory() -> str:
     base: str = tempfile.gettempdir()
     if os.name != 'posix':
         return base
-    return os.path.join(base, f'portalocker-{os.getuid()}')
+    uid: int = os.getuid()  # pragma: not-posix
+    return os.path.join(base, f'portalocker-{uid}')  # pragma: not-posix
 
 
 def _ensure_private_directory(path: str) -> None:
@@ -3417,24 +3431,24 @@ def _ensure_private_directory(path: str) -> None:
     """
     if os.name != 'posix':
         return
-    with contextlib.suppress(FileExistsError):
+    with contextlib.suppress(FileExistsError):  # pragma: not-posix
         os.mkdir(path, 0o700)
-    entry: os.stat_result = os.lstat(path)
-    if not stat.S_ISDIR(entry.st_mode):
+    entry: os.stat_result = os.lstat(path)  # pragma: not-posix
+    if not stat.S_ISDIR(entry.st_mode):  # pragma: not-posix
         raise OSError(
             errno.ENOTDIR,
             f'semaphore directory {path!r} is not a directory',
             path,
         )
-    uid: int = os.getuid()
-    if entry.st_uid != uid:
+    uid: int = os.getuid()  # pragma: not-posix
+    if entry.st_uid != uid:  # pragma: not-posix
         raise PermissionError(
             errno.EACCES,
             f'semaphore directory {path!r} is owned by uid {entry.st_uid}, '
             f'not by uid {uid}',
             path,
         )
-    if stat.S_IMODE(entry.st_mode) != 0o700:
+    if stat.S_IMODE(entry.st_mode) != 0o700:  # pragma: not-posix
         os.chmod(path, 0o700)
 
 
