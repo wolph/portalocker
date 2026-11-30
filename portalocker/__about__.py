@@ -104,6 +104,75 @@ def _normalise_name(name: str | None) -> str | None:
     return re.sub(r'[-_.]+', '-', name).lower()
 
 
+def _end_of_string(line: str, index: int, closing: str) -> int:
+    """Return the index behind the string that is open at ``index``.
+
+    Args:
+        line: The line being scanned.
+        index: A position inside the string.
+        closing: The delimiter that ends the string: one quote, or three
+            for a multi-line string.
+
+    Returns:
+        The index of the first character after the closing delimiter,
+        or ``-1`` when the string does not end on this line.
+    """
+    while index < len(line):
+        if line[index] == '\\' and closing[0] == '"':
+            # Only basic strings escape, literal ones take a backslash
+            # as it is.
+            index += 2
+        elif line.startswith(closing, index):
+            index += len(closing)
+            # A multi-line string may end in up to two quotes of its
+            # own, right in front of the delimiter.
+            while len(closing) == 3 and line.startswith(closing[0], index):
+                index += 1
+            return index
+        else:
+            index += 1
+    return -1
+
+
+def _follow_value(line: str, depth: int, closing: str) -> tuple[int, str]:
+    """Follow a TOML value across one line.
+
+    A value continues on the next line while an array or inline table
+    is open, or inside a multi-line string. Brackets inside a string or
+    behind a ``#`` do not count.
+
+    Args:
+        line: The line to scan.
+        depth: The number of arrays and inline tables open before it.
+        closing: The delimiter of the multi-line string open before it,
+            or an empty string.
+
+    Returns:
+        The depth and the open multi-line delimiter after the line.
+    """
+    index: int = 0
+    while index < len(line):
+        if closing:
+            index = _end_of_string(line, index, closing)
+            if index == -1:
+                break
+            closing = ''
+            continue
+        char: str = line[index]
+        index += 1
+        if char == '#':
+            break
+        if char in '\'"':
+            closing = char * 3 if line.startswith(char * 2, index) else char
+            index += len(closing) - 1
+        elif char in '[{':
+            depth += 1
+        elif char in ']}' and depth:
+            depth -= 1
+    # A single-line string ends with its line, closed or not.
+    return depth, closing if len(closing) == 3 else ''
+
+
 def _read_pyproject_version(path: Path) -> str | None:
     """Read the version from a ``pyproject.toml`` file if available.
 
@@ -111,7 +180,10 @@ def _read_pyproject_version(path: Path) -> str | None:
     ``version`` key inside the ``[project]`` table counts, and only
     when that table's ``name`` is this package. A ``pyproject.toml`` of
     some other project above a vendored copy therefore never supplies
-    the version, and a huge planted file cannot stall the import. It is
+    the version, and a huge planted file cannot stall the import. A
+    line that starts with ``[`` is a table header only outside every
+    array, inline table and multi-line string, so a nested array
+    written one row per line does not end the table. It is
     intentionally minimal to avoid runtime dependencies while keeping
     types precise.
 
@@ -128,13 +200,20 @@ def _read_pyproject_version(path: Path) -> str | None:
     in_project: bool = False
     name: str | None = None
     version: str | None = None
+    depth: int = 0
+    closing: str = ''
     for raw_line in content.splitlines():
         line: str = raw_line.strip()
+        if depth or closing:
+            depth, closing = _follow_value(line, depth, closing)
+            continue
         if line.startswith('['):
             if in_project:
                 break
-            in_project = line.rstrip() == '[project]'
+            # A comment may follow the header, as in `[project] # main`.
+            in_project = line.partition('#')[0].rstrip() == '[project]'
             continue
+        depth, closing = _follow_value(line, depth, closing)
         if not in_project or '=' not in line:
             continue
         key, _, value = line.partition('=')

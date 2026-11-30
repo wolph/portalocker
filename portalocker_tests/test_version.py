@@ -296,6 +296,84 @@ def test_read_pyproject_version_toml_edge_cases(
     assert about._read_pyproject_version(path) == expected
 
 
+_NAME: str = 'name = "portalocker"\n'
+_VERSION: str = 'version = "9.9.9"\n'
+
+
+@pytest.mark.parametrize(
+    ('toml', 'expected'),
+    [
+        (f'[project] # metadata\n{_NAME}{_VERSION}', '9.9.9'),
+        (f'[project]# metadata\n{_NAME}{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}m = [\n[1, 2],\n[3, 4],\n]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}m = [\n  [1],\n  ["a"]\n]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}m = [[\n[1],\n],\n[2]]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}a = [\n{{n = "x"}},\n]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = [\n"a[b", # ]\n]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = [\n\'a]#\', "\\"]"\n]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = "it\'s [beta"\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = ]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = "[\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = """\nsome [text\n"""\n{_VERSION}', '9.9.9'),
+        (f"[project]\n{_NAME}d = '''\n[tool.x]\n'''\n{_VERSION}", '9.9.9'),
+        (f'[project]\n{_NAME}d = """\n\\"""\n[x]\n"""\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = ["""a"""", 1]\n{_VERSION}', '9.9.9'),
+        (f'[project]\n{_NAME}d = """[""" # [\n{_VERSION}', '9.9.9'),
+        (
+            f'[project]\n{_NAME}d = """\nversion = "1"\n"""\n{_VERSION}',
+            '9.9.9',
+        ),
+        (f'[project]\n{_NAME}m = [\n[1],\n]\n[tool.x]\n{_VERSION}', None),
+        (f'[project]\n{_NAME}d = """\n"""\n[tool.x]\n{_VERSION}', None),
+        (f'[tool.x]\nd = """\n[project]\n{_NAME}{_VERSION}"""\n', None),
+        (f'[ project ]\n{_NAME}{_VERSION}', None),
+        (f'[[project]]\n{_NAME}{_VERSION}', None),
+        (f'[project] junk\n{_NAME}{_VERSION}', None),
+    ],
+    ids=[
+        'header-comment',
+        'header-comment-no-space',
+        'array-of-arrays',
+        'array-of-arrays-no-trailing-comma',
+        'nested-array-closing-on-one-line',
+        'array-of-inline-tables',
+        'bracket-in-string-and-comment',
+        'bracket-in-literal-and-escaped-quote',
+        'apostrophe-in-basic-string',
+        'stray-closing-bracket',
+        'unterminated-string',
+        'multi-line-string-unmatched-bracket',
+        'multi-line-literal-header-lookalike',
+        'multi-line-string-escaped-delimiter',
+        'multi-line-string-ending-in-a-quote',
+        'multi-line-string-on-one-line',
+        'multi-line-string-version-lookalike',
+        'table-after-array-ends-project',
+        'table-after-multi-line-string-ends-project',
+        'project-lookalike-inside-multi-line-string',
+        'header-with-inner-spaces',
+        'array-of-tables-header',
+        'header-trailing-junk',
+    ],
+)
+def test_read_pyproject_version_follows_multi_line_values(
+    tmp_path: Path, toml: str, expected: str | None
+) -> None:
+    """A line inside a multi-line value is not a table header.
+
+    4.4.2 found the version behind a ``[project] # comment`` header and
+    behind an array whose continuation lines start with ``[``. Only a
+    line that starts with ``[`` outside every array, inline table and
+    multi-line string opens a table, and with it ends ``[project]``.
+    """
+    import portalocker.__about__ as about
+
+    path: Path = tmp_path / 'pyproject.toml'
+    path.write_text(toml, encoding='utf-8')
+
+    assert about._read_pyproject_version(path) == expected
+
+
 def test_read_pyproject_version_follows_a_symlinked_file(
     tmp_path: Path,
 ) -> None:
