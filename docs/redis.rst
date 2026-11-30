@@ -313,7 +313,10 @@ Connection settings and older holders need care:
   shared the subscription and its ``release`` or garbage collection
   revoked the original's lock without a loss signal. An idle lock
   copies into an independent idle lock with its own ``holder_id``.
-  Pickling raises ``TypeError`` in every state.
+  Pickling a ``RedisLock`` raises ``TypeError`` in every state, because
+  its state holds thread locks. A subclass that defines its own
+  ``__getstate__`` and ``__setstate__``, or its own ``__reduce__``,
+  decides for itself what travels and pickles as it did in 4.4.2.
 
 After revocation, a new holder can acquire while the old holder still
 runs. Observing the loss and stopping application work are separate steps,

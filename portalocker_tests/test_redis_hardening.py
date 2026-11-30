@@ -256,12 +256,86 @@ def test_copy_of_held_lock_is_refused_and_original_stays_held(
         lock.release()
 
 
-def test_lock_cannot_be_pickled() -> None:
-    """Pickling a lock raises instead of smuggling a holder identity."""
-    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+_PICKLE_PROTOCOLS: list[int] = list(range(pickle.HIGHEST_PROTOCOL + 1))
 
-    with pytest.raises(TypeError):
-        pickle.dumps(lock)
+
+@pytest.mark.parametrize('protocol', _PICKLE_PROTOCOLS)
+@pytest.mark.parametrize('held', [False, True], ids=['idle', 'held'])
+def test_lock_cannot_be_pickled(protocol: int, held: bool) -> None:
+    """The base class refuses pickle the way 4.4.2 did, held or idle.
+
+    Nothing in `RedisLock` forbids it by name: the instance state holds
+    thread locks (and, while held, the worker thread), which pickle
+    cannot serialise on any protocol. The error is pickle's own, as it
+    was in 4.4.2: ``TypeError``, except that Python 3.10 raises
+    ``pickle.PicklingError`` for a thread lock on protocols 0 and 1.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=decoding,
+        interrupt_on_lost=False,
+    )
+    if held:
+        lock.acquire()
+    try:
+        with pytest.raises(
+            (TypeError, pickle.PicklingError),
+            match=r"(?i)can(not|'t) pickle",
+        ):
+            pickle.dumps(lock, protocol)
+        if held:
+            assert not lock.lost
+            lock.ensure_held()
+    finally:
+        lock.release()
+
+
+class _ConfigOnlyRedisLock(redis.RedisLock):
+    """Ships its configuration through pickle, as a 4.4.2 subclass could."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return {'channel': self.channel, 'timeout': self.timeout}
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        redis.RedisLock.__init__(
+            self,
+            state['channel'],
+            timeout=state['timeout'],
+        )
+
+
+@pytest.mark.parametrize('protocol', _PICKLE_PROTOCOLS)
+def test_subclass_with_its_own_state_hooks_pickles(protocol: int) -> None:
+    """A subclass that strips the process-local state pickles as on 4.4.2.
+
+    The base class must not define a ``__reduce__`` of its own: pickle
+    asks ``__reduce__`` first and would never reach the subclass's
+    ``__getstate__``.
+    """
+    decoding, _raw = _fake_server_pair()
+    channel: str = str(random.random())
+    lock: _ConfigOnlyRedisLock = _ConfigOnlyRedisLock(
+        channel,
+        connection=decoding,
+        timeout=0.25,
+    )
+
+    # The payload is this test's own lock, pickled one line earlier.
+    payload: bytes = pickle.dumps(lock, protocol)
+    twin: _ConfigOnlyRedisLock = pickle.loads(payload)  # noqa: S301
+
+    assert type(twin) is _ConfigOnlyRedisLock
+    assert twin.channel == channel
+    assert twin.timeout == 0.25
+    assert twin.pubsub is None
+    # The twin is a working lock once it has a connection of its own.
+    twin.connection = decoding
+    twin.acquire()
+    try:
+        assert twin._get_subscriber_count(decoding) == 1
+    finally:
+        twin.release()
 
 
 # --- finding 9: forged replies ---------------------------------------------

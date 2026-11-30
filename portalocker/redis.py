@@ -1209,10 +1209,6 @@ class RedisLock(utils.LockBase['RedisLock']):
         del memo
         return self.__copy__()
 
-    def __reduce__(self) -> typing.NoReturn:
-        """Refuse pickling: a holder identity must not travel."""
-        raise TypeError('RedisLock cannot be pickled')
-
     def _after_fork_in_child(self) -> None:
         """Become a distinct holder in a freshly forked child.
 
