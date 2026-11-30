@@ -87,23 +87,36 @@ Unreleased:
    ``holder_id`` and raised ``TypeError`` from ``deepcopy``. A deep copy
    copies the configuration with it, callables such as ``on_lost`` that
    are not plain functions included, and shares only a connection the
-   caller supplied. A subclass with its own ``__getstate__`` and
-   ``__setstate__`` is copied through them and pickles in every lock
-   state as on 4.4.2, but a copy of it while held raises ``TypeError``
-   like the base class. A subclass with its own ``__reduce__`` or
-   ``__reduce_ex__`` is copied and pickled through that method alone,
-   held or idle, as on 4.4.2. The pings of a self-check and of a
-   fenced-grant confirm carry a ``nonce`` that the reply repeats, and
-   the protocol version stays 1. The callback in
-   ``lock.pubsub.channels[channel]`` is a private method that calls
-   ``channel_handler``, so a subclass that replaces ``channel_handler``
-   keeps working. Replies are read on a private client derived from the
-   connection pool and kept outside the instance dictionary, so a bare
-   ``MagicMock()`` connection with a scripted ``pubsub()`` no longer
-   answers ``probe``, while ``MagicMock(spec=redis.Redis)`` still does,
-   and ``vars(lock)`` does not contain that client. A contended
-   ``acquire`` takes a few milliseconds longer, because a drain pass
-   reads on after the expected replies arrived.
+   caller supplied. The pings of a self-check and of a fenced-grant
+   confirm carry a ``nonce`` that the reply repeats, and the protocol
+   version stays 1. The callback in ``lock.pubsub.channels[channel]`` is
+   a private method that calls ``channel_handler``, so a subclass that
+   replaces ``channel_handler`` keeps working. Replies are read on a
+   private client derived from the connection pool and kept outside the
+   instance dictionary, so a bare ``MagicMock()`` connection with a
+   scripted ``pubsub()`` no longer answers ``probe``, while
+   ``MagicMock(spec=redis.Redis)`` still does, and ``vars(lock)`` does
+   not contain that client. A contended ``acquire`` takes a few
+   milliseconds longer, because a drain pass reads on after the expected
+   replies arrived.
+ * What a subclass of ``RedisLock`` can notice in a copy or a pickle:
+   a subclass with its own ``__getstate__`` and ``__setstate__`` is
+   copied through them and pickles in every lock state as on 4.4.2, but
+   a copy of it while held raises ``TypeError`` like the base class. A
+   subclass with its own ``__reduce__`` or ``__reduce_ex__`` is copied
+   and pickled through that method alone, held or idle, as on 4.4.2.
+   Only a hook the class defines counts for a copy: a ``__reduce_ex__``
+   assigned on one instance, or on Python 3.10 a ``__getstate__`` that
+   only ``__getattr__`` supplies, is still used by ``pickle`` and no
+   longer by ``copy.copy`` and ``copy.deepcopy``. A lock unpickled from
+   a subclass with state hooks carries the ``holder_id`` of the lock it
+   was made from, as on 4.4.2. While that original holds the lock,
+   ``probe`` on the unpickled one raises ``LockException`` where 4.4.2
+   reported one holder, because a reply that names the prober's own
+   ``holder_id`` in another mode counts as conflicting. A copy of a
+   lock whose class cannot be hashed (``__eq__`` without ``__hash__``)
+   is not reached by the fork hook, so it keeps its ``holder_id`` in a
+   forked child.
  * What code that changes how a ``RedisLock`` answers pings can notice:
    ``channel_handler`` is looked up for every message, so a handler
    assigned to the instance after ``acquire`` takes effect, where 4.4.2
