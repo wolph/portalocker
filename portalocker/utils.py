@@ -164,12 +164,13 @@ _PID_FILE_READ_LIMIT: int = 64
 def _read_regular_file_bounded(filename: str, limit: int) -> bytes:
     """Read at most ``limit + 1`` bytes from the regular file at ``filename``.
 
-    The open refuses a final-component symlink (``O_NOFOLLOW``) and does
-    not block on a FIFO (``O_NONBLOCK``), and the descriptor is checked
-    to be a regular file before anything is read, so a FIFO, a device
-    or a symlink planted at the path reads as unreadable instead of
-    hanging or streaming. Each flag is looked up with ``getattr`` so
-    Windows, which lacks them, keeps its plain open.
+    The open does not block on a FIFO (``O_NONBLOCK``) and the
+    descriptor is checked to be a regular file before anything is read,
+    so a FIFO or a device at the path reads as unreadable instead of
+    hanging or streaming. A symlink is followed, as a plain open follows
+    it, and the check then applies to what the link points at. Each flag
+    is looked up with ``getattr`` so Windows, which lacks them, keeps
+    its plain open.
 
     Args:
         filename: The path to read.
@@ -186,7 +187,6 @@ def _read_regular_file_bounded(filename: str, limit: int) -> bytes:
     """
     flags: int = (
         os.O_RDONLY
-        | getattr(os, 'O_NOFOLLOW', 0)
         | getattr(os, 'O_NONBLOCK', 0)
         | getattr(os, 'O_CLOEXEC', 0)
         | getattr(os, 'O_BINARY', 0)

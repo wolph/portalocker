@@ -472,18 +472,74 @@ def test_read_pid_returns_none_for_a_device() -> None:
 
 
 @posix_only
-def test_read_pid_returns_none_for_symlink(tmp_path: pathlib.Path) -> None:
-    """A symlink at the pid path is not followed."""
+@pytest.mark.parametrize('relative', [False, True])
+def test_read_pid_follows_a_symlink_to_the_pid_file(
+    tmp_path: pathlib.Path,
+    relative: bool,
+) -> None:
+    """A pid path that is a symlink reads the pid file it points at.
+
+    A status command reads ``/var/run/app.pid`` this way when that name
+    is a link to the real pid file, as 4.4.2 did.
+    """
     real: pathlib.Path = tmp_path / 'real.pid'
-    real.write_text('123')
+    real.write_text('123\n')
     link: pathlib.Path = tmp_path / 'daemon.pid'
-    link.symlink_to(real)
+    link.symlink_to(real.name if relative else real)
+    lock: portalocker.PidFileLock = portalocker.PidFileLock(link)
+
+    assert lock.read_pid() == 123
+    assert link.is_symlink()
+
+
+@posix_only
+@pytest.mark.timeout(5)
+def test_read_pid_returns_none_for_a_symlink_to_a_fifo(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Following a symlink does not bring the blocking FIFO read back."""
+    fifo: pathlib.Path = tmp_path / 'fifo'
+    os.mkfifo(fifo)
+    link: pathlib.Path = tmp_path / 'daemon.pid'
+    link.symlink_to(fifo)
     lock: portalocker.PidFileLock = portalocker.PidFileLock(link)
 
     pid, error = lock._read_pid()
 
     assert pid is None
     assert isinstance(error, OSError)
+    assert error.errno == errno.EINVAL
+
+
+@posix_only
+def test_read_pid_returns_none_for_a_symlink_to_a_device(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A device behind a symlink is refused before anything is read."""
+    link: pathlib.Path = tmp_path / 'daemon.pid'
+    link.symlink_to(os.devnull)
+    lock: portalocker.PidFileLock = portalocker.PidFileLock(link)
+
+    pid, error = lock._read_pid()
+
+    assert pid is None
+    assert isinstance(error, OSError)
+    assert error.errno == errno.EINVAL
+
+
+@posix_only
+def test_read_pid_returns_none_for_a_dangling_symlink(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A link to nothing reads as a missing pid file."""
+    link: pathlib.Path = tmp_path / 'daemon.pid'
+    link.symlink_to(tmp_path / 'missing.pid')
+    lock: portalocker.PidFileLock = portalocker.PidFileLock(link)
+
+    pid, error = lock._read_pid()
+
+    assert pid is None
+    assert isinstance(error, FileNotFoundError)
 
 
 def test_read_pid_bounds_the_read(tmp_path: pathlib.Path) -> None:
