@@ -3409,12 +3409,13 @@ class BoundedSemaphore(LockBase['Lock | None']):
     users anybody can create or lock the slot files in advance and deny
     the semaphore, and a slot file created by another user is typically
     not writable for you, which makes `acquire` raise `PermissionError`
-    instead of treating the slot as busy. A planted symlink or FIFO at a
-    slot path is refused rather than followed (see `Lock._get_fh`), but
-    only a private ``directory`` keeps other users out. Up to 4.4.2 the
-    default was the shared temporary directory itself, so a process on
-    4.4.2 or older and one on this release do not share default slots:
-    pass the same explicit `directory` to both during a mixed upgrade.
+    instead of treating the slot as busy. A slot path is opened like any
+    other lock path, so a symlink planted there is followed and a FIFO
+    blocks the open, and only a private ``directory`` keeps other users
+    out. Up to 4.4.2 the default was the shared temporary directory
+    itself, so a process on 4.4.2 or older and one on this release do
+    not share default slots: pass the same explicit `directory` to both
+    during a mixed upgrade.
 
     Prefer `NamedBoundedSemaphore`, a drop-in replacement for this class.
     Without an explicit `name` this class falls back to the shared default
@@ -3862,10 +3863,12 @@ class NamedBoundedSemaphore(BoundedSemaphore):
     acquired semaphore raises `TypeError`; only the configuration of an
     unheld semaphore is transferred, with a fresh local thread lock.
 
-    The slot files live in `directory`, the shared system temporary
-    directory by default. Prefer a private directory that no tmp cleaner
-    prunes: see `BoundedSemaphore` for how a deleted or foreign-owned slot
-    file breaks the semaphore.
+    The slot files live in `directory`. The default is the private
+    per-user directory ``portalocker-<uid>`` under the system temporary
+    directory on POSIX and the system temporary directory itself on
+    Windows. Tmp cleaners prune both on many systems, so prefer a
+    directory that is exempt from cleanup: see `BoundedSemaphore` for how
+    a deleted or foreign-owned slot file breaks the semaphore.
 
     >>> semaphore = NamedBoundedSemaphore(2, name='test')
     >>> str(semaphore.get_filenames()[0])
