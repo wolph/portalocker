@@ -212,96 +212,6 @@ def _read_regular_file_bounded(filename: str, limit: int) -> bytes:
         os.close(fd)
 
 
-def _verify_lock_descriptor(  # pragma: not-posix
-    fd: int,
-    path: str,
-    nonblock: int,
-) -> None:
-    """Check that ``fd`` names a regular, singly linked file, or raise.
-
-    Args:
-        fd: The descriptor `_guarded_opener` just opened.
-        path: The lock path, for the error message.
-        nonblock: The ``O_NONBLOCK`` flag to clear again, or zero.
-
-    Raises:
-        OSError: ``EINVAL`` for anything but a regular file, ``EMLINK``
-            for a file with more than one link.
-    """
-    entry: os.stat_result = os.fstat(fd)
-    if stat.S_ISDIR(entry.st_mode):
-        # The error a plain open raised for a directory, kept so an
-        # ``except IsADirectoryError`` around a read-mode lock still
-        # catches it.
-        raise IsADirectoryError(
-            errno.EISDIR,
-            os.strerror(errno.EISDIR),
-            path,
-        )
-    if not stat.S_ISREG(entry.st_mode):
-        raise OSError(
-            errno.EINVAL,
-            f'lock path {path!r} is not a regular file',
-            path,
-        )
-    if entry.st_nlink != 1:
-        raise OSError(
-            errno.EMLINK,
-            f'lock path {path!r} has {entry.st_nlink} links',
-            path,
-        )
-    if nonblock:  # pragma: no branch - platform constant
-        # Only reached on POSIX, where the module exists; importing it
-        # here keeps the module importable on Windows.
-        import fcntl  # noqa: PLC0415
-
-        fcntl.fcntl(
-            fd,
-            fcntl.F_SETFL,
-            fcntl.fcntl(fd, fcntl.F_GETFL) & ~nonblock,
-        )
-
-
-def _guarded_opener(path: str, flags: int) -> int:  # pragma: not-posix
-    """Open a lock path without following a planted entry.
-
-    The default ``opener`` of `Lock._get_fh` on POSIX. ``O_NOFOLLOW``
-    refuses a symlink as the final path component (``ELOOP``) and
-    ``O_NONBLOCK`` keeps the open from blocking on a FIFO; the
-    descriptor is then checked by `_verify_lock_descriptor` to be a
-    regular file with exactly one link, so a FIFO, a device or a hard
-    link to somebody else's file is refused (``EINVAL`` and ``EMLINK``)
-    before the lock is taken and before a mode ``w`` lock truncates it.
-    The non-blocking flag is cleared again afterwards, so the handle
-    behaves exactly like one from the builtin opener. The mode
-    ``0o666`` is what the builtin opener passes, so created files get
-    the same umask-adjusted mode.
-
-    Args:
-        path: The lock path.
-        flags: The flags the builtin ``open`` derived from the mode.
-
-    Returns:
-        The opened descriptor.
-
-    Raises:
-        OSError: The open failed or the path names anything other than a
-            regular file with a single link.
-    """
-    nonblock: int = getattr(os, 'O_NONBLOCK', 0)
-    fd: int = os.open(
-        path,
-        flags | getattr(os, 'O_NOFOLLOW', 0) | nonblock,
-        0o666,
-    )
-    try:
-        _verify_lock_descriptor(fd, path, nonblock)
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
-
-
 def _open_exclusive_temp(
     path: pathlib.Path,
     binary: bool,
@@ -1343,13 +1253,7 @@ class Lock(LockBase[IOT]):
                 unlocking or closing in `release`, instead of swallowing
                 them. Off by default for backwards compatibility.
             **file_open_kwargs: Passed straight through to `open`, for
-                things like ``encoding`` or ``buffering``. On POSIX the
-                lock path is opened through a guarded ``opener`` that
-                refuses a symlink, a hard link or a FIFO planted at the
-                path (see `Lock._get_fh`); passing your own ``opener``
-                replaces that guard, so a custom opener takes over the
-                responsibility of keeping the lock file in a directory
-                only this lock's principal can write to.
+                things like ``encoding`` or ``buffering``.
 
         Warns:
             UserWarning: An explicit `timeout` was combined with blocking
@@ -1790,28 +1694,13 @@ class Lock(LockBase[IOT]):
                 )
 
     def _get_fh(self) -> IOT:
-        """Open the file and return the new, still unlocked filehandle.
-
-        On POSIX the file is opened through `_guarded_opener` unless the
-        caller supplied an ``opener`` of their own: a symlink, hard link
-        or FIFO planted at the lock path is refused instead of followed,
-        so a mode ``w`` lock can never truncate somebody else's file
-        through the lock path and `acquire` cannot block on a FIFO. A
-        caller-supplied ``opener`` takes over that responsibility.
-        """
-        open_kwargs: dict[str, typing.Any] = self.file_open_kwargs
-        # ``opener=None`` is the builtin default, not a custom opener.
-        if os.name == 'posix' and open_kwargs.get('opener') is None:
-            open_kwargs = {  # pragma: not-posix
-                **open_kwargs,
-                'opener': _guarded_opener,
-            }
+        """Open the file and return the new, still unlocked filehandle."""
         return typing.cast(
             'IOT',
             open(  # noqa: SIM115
                 self.filename,
                 self.mode,
-                **open_kwargs,
+                **self.file_open_kwargs,
             ),
         )
 

@@ -174,8 +174,9 @@ Costs:
   a shared directory can create or lock them in advance and deny the
   semaphore, and a slot file owned by another user typically raises
   ``PermissionError`` out of ``acquire`` instead of counting as busy. A
-  symlink or FIFO planted at a slot path is refused rather than followed,
-  but only a private directory keeps other users out. Up to 4.4.2 the
+  slot path is opened like any other lock path, so a symlink planted
+  there is followed and a FIFO blocks the open: only a private directory
+  keeps other users out. Up to 4.4.2 the
   default was the shared temporary directory itself, so a process on an
   older release and one on this release do not share default slots. Pass
   both the same explicit ``directory`` during a mixed upgrade.
