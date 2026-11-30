@@ -242,6 +242,40 @@ def test_open_atomic_existing_destination_check_survives_optimization(
     assert target.read_bytes() == existing
 
 
+@pytest.mark.skipif(
+    os.name != 'posix',
+    reason='creating a symlink needs a privilege on Windows',
+)
+@pytest.mark.parametrize('points_at', ['nowhere', 'destination.bin'])
+def test_open_atomic_refuses_a_dangling_symlink_destination_on_entry(
+    tmp_path: pathlib.Path,
+    points_at: str,
+) -> None:
+    """A symlink that leads nowhere occupies the destination all the same.
+
+    The entry check has to see the link itself. A check that follows it
+    reports the name as free, runs the body and only fails at
+    publication, which keeps the payload: one full temporary file per
+    attempt. The second parameter is a link to itself, which resolves
+    to nothing either.
+    """
+    target: pathlib.Path = tmp_path / 'destination.bin'
+    target.symlink_to(tmp_path / points_at)
+
+    with (
+        pytest.raises(FileExistsError) as exc_info,
+        portalocker.open_atomic(target),
+    ):
+        pass
+
+    # The entry check names the destination alone. The publication
+    # would have named the temporary file first.
+    assert exc_info.value.filename == str(target)
+    assert exc_info.value.filename2 is None
+    assert list(tmp_path.iterdir()) == [target], 'a temp file was left'
+    assert target.is_symlink()
+
+
 def test_open_atomic_preserves_destination_created_before_publication(
     tmp_path: pathlib.Path,
 ) -> None:

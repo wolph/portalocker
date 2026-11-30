@@ -429,7 +429,8 @@ def open_atomic(
 
     The destination must not exist when entering or publishing the context.
     A destination that exists on entry raises :class:`FileExistsError`
-    straight away. If another actor creates it while the context is open,
+    straight away, and so does a symlink at the destination that leads
+    nowhere. If another actor creates it while the context is open,
     publication raises :class:`FileExistsError` as well and leaves that
     destination untouched.
 
@@ -498,7 +499,11 @@ def open_atomic(
 
     path = path.absolute()
 
-    if path.exists():
+    # `exists` follows a symlink, so a link that leads nowhere reads as
+    # a free name. The link occupies the name all the same and the
+    # publication refuses it, after the body ran and with the payload
+    # kept, so it is refused here like any other existing destination.
+    if path.exists() or path.is_symlink():
         raise FileExistsError(
             errno.EEXIST,
             os.strerror(errno.EEXIST),
