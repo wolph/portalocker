@@ -3460,7 +3460,10 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 default, selects the private per-user directory described
                 in the class documentation, created on the first acquire.
                 An explicit directory must already exist; acquiring inside
-                a missing directory raises `FileNotFoundError`.
+                a missing directory raises `FileNotFoundError`. A
+                directory assigned to the attribute after construction
+                counts as explicit: it is used as it is, never created
+                and never chmodded.
             timeout: See `LockBase`.
             check_interval: See `LockBase`.
             fail_when_locked: See `LockBase`. Defaults to `True` here.
@@ -3477,10 +3480,15 @@ class BoundedSemaphore(LockBase['Lock | None']):
         self.maximum = maximum
         self.name = name
         self.filename_pattern = filename_pattern
-        self._directory_is_default: bool = directory is None
-        self.directory: str = (
-            _default_semaphore_directory() if directory is None else directory
-        )
+        # The private default this constructor picked, or `None` for a
+        # directory of the caller. `try_lock` compares it with `directory`
+        # on every sweep, so a directory assigned after construction is
+        # used as it is, the way 4.4.2 used every directory.
+        default: str | None = None
+        if directory is None:
+            default = directory = _default_semaphore_directory()
+        self._default_directory: str | None = default
+        self.directory: str = directory
         self.lock = None
         super().__init__(
             timeout=timeout,
@@ -3724,10 +3732,14 @@ class BoundedSemaphore(LockBase['Lock | None']):
         """
         if self.lock is not None:
             raise exceptions.LockException('Already locked')
-        # A subclass that skipped the base constructor has no flag and
-        # uses whatever directory it set itself.
-        if getattr(self, '_directory_is_default', False):
-            _ensure_private_directory(self.directory)
+        # Only the default this instance picked itself is created and
+        # kept private. A directory assigned after construction, by a
+        # subclass or through the attribute, belongs to the caller and is
+        # used as it is. A subclass that skipped the base constructor has
+        # no default at all.
+        default: str | None = getattr(self, '_default_directory', None)
+        if default is not None and self.directory == default:
+            _ensure_private_directory(default)
         filename: Filename
         for filename in filenames:
             logger.debug('trying lock for %r', filename)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import errno
 import os
 import pathlib
@@ -154,3 +155,176 @@ def test_default_directory_survives_pickling(temp_root: pathlib.Path) -> None:
     assert twin.directory == semaphore.directory
     with twin:
         assert (_expected_default(temp_root) / 'spam.00.lock').is_file()
+
+
+class _PinnedDirectorySemaphore(portalocker.NamedBoundedSemaphore):
+    """Pins its lock directory after the base constructor ran."""
+
+    def __init__(self, maximum: int, name: str, lock_dir: str) -> None:
+        super().__init__(maximum, name, timeout=0)
+        self.directory = lock_dir
+
+
+def _assigned(directory: str) -> portalocker.BoundedSemaphore:
+    semaphore: portalocker.NamedBoundedSemaphore = (
+        portalocker.NamedBoundedSemaphore(1, name='spam', timeout=0)
+    )
+    semaphore.directory = directory
+    return semaphore
+
+
+def _pinned(directory: str) -> portalocker.BoundedSemaphore:
+    return _PinnedDirectorySemaphore(1, 'spam', directory)
+
+
+def _transfer(
+    semaphore: portalocker.BoundedSemaphore, method: str
+) -> portalocker.BoundedSemaphore:
+    """Return a twin made by pickle, ``copy.copy`` or ``copy.deepcopy``."""
+    if method == 'pickle':
+        # The bytes come from the line itself, nothing untrusted is loaded.
+        return typing.cast(
+            'portalocker.BoundedSemaphore',
+            pickle.loads(pickle.dumps(semaphore)),  # noqa: S301
+        )
+    if method == 'copy':
+        return copy.copy(semaphore)
+    return copy.deepcopy(semaphore)
+
+
+#: The two ways working code sets a directory after construction.
+reassigned = pytest.mark.parametrize(
+    'factory', [_assigned, _pinned], ids=['attribute', 'subclass']
+)
+
+
+@posix_only
+@reassigned
+def test_directory_set_after_construction_keeps_its_mode(
+    temp_root: pathlib.Path,
+    factory: typing.Callable[[str], portalocker.BoundedSemaphore],
+) -> None:
+    """A directory the caller set afterwards is theirs, group access too.
+
+    4.4.2 used whatever ``directory`` held at acquire time. The private
+    treatment is for the default this library picked and nothing else.
+    """
+    shared: pathlib.Path = temp_root / 'shared'
+    shared.mkdir()
+    os.chmod(shared, 0o775)
+    semaphore: portalocker.BoundedSemaphore = factory(str(shared))
+
+    with semaphore:
+        assert (shared / 'spam.00.lock').is_file()
+
+    assert stat.S_IMODE(os.lstat(shared).st_mode) == 0o775
+    assert not _expected_default(temp_root).exists()
+
+
+@posix_only
+@reassigned
+def test_directory_set_after_construction_may_be_a_symlink(
+    temp_root: pathlib.Path,
+    factory: typing.Callable[[str], portalocker.BoundedSemaphore],
+) -> None:
+    """A symlink to the real lock directory is followed, as on 4.4.2."""
+    shared: pathlib.Path = temp_root / 'shared'
+    shared.mkdir()
+    link: pathlib.Path = temp_root / 'link'
+    link.symlink_to(shared)
+    semaphore: portalocker.BoundedSemaphore = factory(str(link))
+
+    with semaphore:
+        assert (shared / 'spam.00.lock').is_file()
+
+
+@posix_only
+@reassigned
+def test_missing_directory_set_after_construction_is_not_created(
+    temp_root: pathlib.Path,
+    factory: typing.Callable[[str], portalocker.BoundedSemaphore],
+) -> None:
+    """Only the default is created, a missing one of the caller raises."""
+    missing: pathlib.Path = temp_root / 'missing'
+    semaphore: portalocker.BoundedSemaphore = factory(str(missing))
+
+    with pytest.raises(FileNotFoundError):
+        semaphore.acquire()
+
+    assert not missing.exists()
+    assert semaphore.lock is None
+
+
+@posix_only
+@pytest.mark.parametrize('relative', ['', '.'])
+def test_relative_directory_set_after_construction_is_the_working_directory(
+    temp_root: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    relative: str,
+) -> None:
+    """``''`` and ``'.'`` mean the working directory, which keeps its mode."""
+    project: pathlib.Path = temp_root / 'project'
+    project.mkdir()
+    os.chmod(project, 0o755)
+    monkeypatch.chdir(project)
+    semaphore: portalocker.BoundedSemaphore = _assigned(relative)
+
+    with semaphore:
+        assert (project / 'spam.00.lock').is_file()
+
+    assert stat.S_IMODE(os.lstat(project).st_mode) == 0o755
+
+
+@posix_only
+def test_default_assigned_back_is_private_again(
+    temp_root: pathlib.Path,
+) -> None:
+    """The decision is made at acquire time, from what ``directory`` holds."""
+    expected: pathlib.Path = _expected_default(temp_root)
+    semaphore: portalocker.BoundedSemaphore = _assigned(str(temp_root))
+    semaphore.directory = str(expected)
+
+    with semaphore:
+        assert stat.S_IMODE(os.lstat(expected).st_mode) == 0o700
+        assert (expected / 'spam.00.lock').is_file()
+
+
+@posix_only
+@pytest.mark.parametrize('method', ['pickle', 'copy', 'deepcopy'])
+def test_directory_set_after_construction_survives_a_transfer(
+    temp_root: pathlib.Path, method: str
+) -> None:
+    """A twin keeps the caller's directory and leaves it alone as well."""
+    shared: pathlib.Path = temp_root / 'shared'
+    shared.mkdir()
+    os.chmod(shared, 0o775)
+    twin: portalocker.BoundedSemaphore = _transfer(
+        _assigned(str(shared)), method
+    )
+
+    with twin:
+        assert (shared / 'spam.00.lock').is_file()
+
+    assert stat.S_IMODE(os.lstat(shared).st_mode) == 0o775
+    assert not _expected_default(temp_root).exists()
+
+
+@posix_only
+@pytest.mark.parametrize('method', ['pickle', 'copy', 'deepcopy'])
+def test_twin_of_a_default_semaphore_takes_a_directory_of_its_own(
+    temp_root: pathlib.Path, method: str
+) -> None:
+    """Assigning a directory to the twin of a default semaphore is honoured."""
+    shared: pathlib.Path = temp_root / 'shared'
+    shared.mkdir()
+    os.chmod(shared, 0o775)
+    twin: portalocker.BoundedSemaphore = _transfer(
+        portalocker.NamedBoundedSemaphore(1, name='spam', timeout=0), method
+    )
+    twin.directory = str(shared)
+
+    with twin:
+        assert (shared / 'spam.00.lock').is_file()
+
+    assert stat.S_IMODE(os.lstat(shared).st_mode) == 0o775
+    assert not _expected_default(temp_root).exists()
