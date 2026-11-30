@@ -3565,6 +3565,31 @@ class BoundedSemaphore(LockBase['Lock | None']):
         self._state_lock = threading.RLock()
         _live_locks.add(self)
 
+    def _own_state_lock(self) -> threading.RLock:
+        """Return the state lock, creating it for a twin restored without.
+
+        `__getstate__` leaves the thread lock out and `__setstate__`
+        makes a new one. A subclass with a ``__setstate__`` of its own
+        that never calls the base one restores a twin without a thread
+        lock, where 4.4.2 handed that hook the lock inside ``__dict__``.
+        Such a twin gets its lock here, on its first `try_lock` or
+        `release`, and is registered for the fork hook like every other
+        instance.
+
+        Returns:
+            The state lock of this instance.
+        """
+        try:
+            return self._state_lock
+        except AttributeError:
+            # `setdefault` is one atomic dictionary operation, so two
+            # threads that both find the lock missing agree on one lock.
+            state_lock: threading.RLock = vars(self).setdefault(
+                '_state_lock', threading.RLock()
+            )
+            _live_locks.add(self)
+            return state_lock
+
     def get_filenames(self) -> typing.Sequence[pathlib.Path]:
         """Return the path of every slot, in order.
 
@@ -3756,7 +3781,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 except exceptions.AlreadyLocked:
                     # Taken by someone else; try the next candidate file.
                     continue
-                with self._state_lock:
+                with self._own_state_lock():
                     if self.lock is None:
                         self.lock = lock
                         published = True
@@ -3770,7 +3795,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 # `Lock.acquire` rolls its own failures back before
                 # raising, which makes the release below a no-op for
                 # interrupts landing inside the acquire itself.
-                with self._state_lock:
+                with self._own_state_lock():
                     if self.lock is lock:
                         self.lock = None
                 lock.release()
@@ -3798,7 +3823,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
         rest are no-ops.
         """
         lock: Lock | None
-        with self._state_lock:
+        with self._own_state_lock():
             lock, self.lock = self.lock, None
         if lock is not None:
             lock.release()
