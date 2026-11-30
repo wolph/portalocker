@@ -1268,3 +1268,98 @@ def test_copy_goes_through_a_subclass_getstate() -> None:
     assert isinstance(twin, _OwnShapeRedisLock)
     assert twin.restored_from == 'custom'
     assert twin.holder_id != lock.holder_id
+
+
+# --- behaviour 4.4.2 released that the hardening keeps ----------------------
+
+_LONG_CHANNELS: dict[str, str] = {
+    'ascii': 'a' * 8000,
+    'e-acute': 'é' * 2000,
+    'emoji': '\U0001f512' * 400,
+    'quotes': '"' * 3000,
+    'backslashes': '\\' * 3000,
+    'control': '\x01' * 1000,
+}
+
+
+@pytest.mark.parametrize(
+    'channel',
+    list(_LONG_CHANNELS.values()),
+    ids=list(_LONG_CHANNELS),
+)
+def test_holder_on_a_long_channel_answers_pings(channel: str) -> None:
+    """A channel name of any length keeps its holder visible, as on 4.4.2.
+
+    The ping carries the response channel, which starts with the lock
+    channel, JSON-escaped: an ``e`` with an acute accent costs six
+    characters and an emoji twelve. A frame bound that ignored the
+    channel name made a healthy holder drop every honest ping, and the
+    contender then treated it as crashed.
+    """
+    decoding, _raw = _fake_server_pair()
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=decoding,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    prober: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=decoding,
+        unavailable_timeout=0.5,
+    )
+    holder.acquire()
+    try:
+        holders: list[redis.RedisLockHolder] = prober.probe(timeout=1)
+        assert [h.holder_id for h in holders] == [holder.holder_id]
+        with pytest.raises(exceptions.AlreadyLocked):
+            prober.acquire(timeout=0.3, fail_when_locked=True)
+        assert not holder.lost
+        holder.ensure_held()
+    finally:
+        prober.release()
+        holder.release()
+
+
+def test_frame_bound_grows_with_the_escaped_channel_name() -> None:
+    """The bound is the fixed allowance plus the channel as JSON writes it."""
+    short: redis.RedisLock = redis.RedisLock('c')
+    long: redis.RedisLock = redis.RedisLock('é' * 700)
+
+    assert short._max_frame_chars() == redis._MAX_FRAME_CHARS + len('"c"')
+    assert long._max_frame_chars() == redis._MAX_FRAME_CHARS + 2 + 6 * 700
+    # The live channel counts, also when it was assigned after construction.
+    short.channel = 'é' * 700
+    assert short._max_frame_chars() == long._max_frame_chars()
+
+
+def test_frame_far_beyond_a_long_channels_bound_is_dropped() -> None:
+    """A long channel raises the bound, it does not remove it."""
+    lock, published = _recording_lock()
+    lock.channel = 'a' * 8000
+    within: str = json.dumps({'response_channel': 'r', 'pad': 'x' * 8000})
+    beyond: str = json.dumps({'response_channel': 'r', 'pad': 'x' * 100_000})
+    assert redis._MAX_FRAME_CHARS < len(within) < lock._max_frame_chars()
+
+    lock.channel_handler({'type': 'message', 'data': beyond})
+    assert published == []
+    lock.channel_handler({'type': 'message', 'data': within})
+    assert [channel for channel, _ in published] == ['r']
+
+    record: dict[str, typing.Any] = {
+        'holder_id': 'b' * 32,
+        'mode': 'shared',
+        'protocol': redis.REDIS_LOCK_PROTOCOL_VERSION,
+        'pad': 'x' * 8000,
+    }
+    assert not lock._parse_lock_response(json.dumps(record), 0).legacy
+    record['pad'] = 'x' * 100_000
+    assert lock._parse_lock_response(json.dumps(record), 0).legacy
+
+
+def test_decode_frame_honours_the_callers_bound() -> None:
+    """Without a bound the fixed allowance applies, with one the caller's."""
+    payload: str = json.dumps({'pad': 'x' * 5000})
+
+    assert redis._decode_frame(payload) is None
+    assert redis._decode_frame(payload, 6000) == {'pad': 'x' * 5000}

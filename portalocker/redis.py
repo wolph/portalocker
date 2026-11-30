@@ -159,10 +159,13 @@ REDIS_LOCK_PROTOCOL_VERSION = 1
 #: predecessor is collected in the same pass instead of after a full
 #: jittered drain interval (#145).
 _PROBE_REPLY_GRACE = 0.005
-#: Largest frame, in characters, the ping handler and the reply parser
-#: will try to decode. A protocol record is a few hundred bytes; anything
-#: beyond this bound is somebody else's traffic (or an attempt to make
-#: the decoder spend memory or stack) and is dropped unread.
+#: Fixed part of the largest frame, in characters, the ping handler and
+#: the reply parser will try to decode. A protocol record is a few
+#: hundred bytes next to the channel name a ping carries inside its
+#: response channel, so a lock adds the length of its own JSON-escaped
+#: channel name to this allowance (see `RedisLock._max_frame_chars`).
+#: Anything beyond that sum is somebody else's traffic (or an attempt
+#: to make the decoder spend memory or stack) and is dropped unread.
 _MAX_FRAME_CHARS = 4096
 #: Frames one drain pass of `RedisLock._drain_probe_replies` reads past
 #: the expected subscriber count before giving the pass up. The pass
@@ -178,14 +181,17 @@ _SURPLUS_DRAIN_FRAMES = 16
 _HELD_SERVICE_FRAMES = 64
 
 
-def _decode_frame(raw_data: typing.Any) -> dict[str, typing.Any] | None:
+def _decode_frame(
+    raw_data: typing.Any,
+    max_chars: int = _MAX_FRAME_CHARS,
+) -> dict[str, typing.Any] | None:
     """Decode one pubsub payload into a JSON object, or give up quietly.
 
     The lock channel and every response channel are writable by any
     client of the server, so a frame can be anything at all. Only a
     string, or UTF-8 bytes from a client that does not decode responses
     (redis-py's default, which the release accepted through
-    ``json.loads``), of at most `_MAX_FRAME_CHARS` characters or bytes
+    ``json.loads``), of at most ``max_chars`` characters or bytes
     that decodes to a JSON object is accepted; everything else -
     oversized payloads, bytes that are not UTF-8, invalid JSON, numbers
     past the integer conversion limit, nesting deep enough to exhaust
@@ -196,13 +202,16 @@ def _decode_frame(raw_data: typing.Any) -> dict[str, typing.Any] | None:
 
     Args:
         raw_data: The payload exactly as received.
+        max_chars: The largest payload to decode, in characters or
+            bytes. A lock passes `RedisLock._max_frame_chars`, which
+            adds its own channel name to the fixed `_MAX_FRAME_CHARS`.
 
     Returns:
         The decoded object, or `None` when the frame is not a record.
     """
     if not isinstance(raw_data, (str, bytes, bytearray)):
         return None
-    if len(raw_data) > _MAX_FRAME_CHARS:
+    if len(raw_data) > max_chars:
         return None
     try:
         data: typing.Any = json.loads(raw_data)
@@ -1273,6 +1282,33 @@ class RedisLock(utils.LockBase['RedisLock']):
         """Get the subscriber count for our channel."""
         return connection.pubsub_numsub(self.channel)[0][1]
 
+    def _max_frame_chars(self) -> int:
+        """Return the largest frame this lock will try to decode.
+
+        A ping carries its response channel, ``<channel>-<32 hex>``, and
+        ``json.dumps`` escapes it: a quote or a backslash costs two
+        characters, a control character or a non-ASCII character up to
+        six, and a character outside the Basic Multilingual Plane
+        twelve. A fixed bound therefore made the holder of a long
+        channel drop the honest pings of its own protocol, while 4.4.2
+        answered a channel of any length. The bound is the fixed
+        `_MAX_FRAME_CHARS` allowance plus the channel name as JSON
+        writes it, so no frame this lock or a peer on the same channel
+        publishes for the protocol can exceed it, and a frame far
+        beyond it is still dropped unread.
+
+        Computed from the live `channel` on every call instead of once
+        in the constructor, because a channel assigned afterwards, or a
+        subclass that restores its state without the constructor, must
+        get the bound of the channel it actually uses. The ``str()``
+        mirrors the f-string that builds the response channel, so the
+        bound never raises on the worker thread.
+
+        Returns:
+            The bound in characters or bytes, for `_decode_frame`.
+        """
+        return _MAX_FRAME_CHARS + len(json.dumps(str(self.channel)))
+
     def channel_handler(self, message: dict[str, str]) -> None:
         """Answer a liveness ping with this holder's record.
 
@@ -1319,6 +1355,7 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         data_dict: dict[str, typing.Any] | None = _decode_frame(
             message.get('data'),
+            self._max_frame_chars(),
         )
         if data_dict is None:
             logger.debug('Invalid Redis lock message: %r', message)
@@ -2581,7 +2618,10 @@ class RedisLock(utils.LockBase['RedisLock']):
             The parsed holder, or a legacy exclusive holder when the
             reply could not be interpreted.
         """
-        data: dict[str, typing.Any] | None = _decode_frame(raw_data)
+        data: dict[str, typing.Any] | None = _decode_frame(
+            raw_data,
+            self._max_frame_chars(),
+        )
         if data is not None:
             holder_id: typing.Any = data.get('holder_id')
             mode: typing.Any = data.get('mode')
