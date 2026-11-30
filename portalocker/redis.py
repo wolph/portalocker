@@ -297,6 +297,12 @@ def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
     A state of `None` restores nothing and calls no ``__setstate__``,
     which is how ``copy`` and ``pickle`` read a subclass's
     ``__getstate__`` that returns `None`.
+
+    Without a ``__setstate__`` only a tuple of exactly two parts is
+    read as a (dictionary, slot values) pair, and a part that is `None`
+    is left alone: ``(None, slots)`` restores the slots and no
+    dictionary, ``(dictionary, None)`` the dictionary and no slots.
+    Every other state updates the instance dictionary.
     """
     if state is None:
         return
@@ -304,14 +310,18 @@ def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
     if callable(setstate):
         setstate(state)
         return
-    slots: dict[str, typing.Any] = {}
-    if isinstance(state, tuple):
-        state, slots = typing.cast(
-            'tuple[dict[str, typing.Any], dict[str, typing.Any]]', state
-        )
-    vars(twin).update(state)
-    for name, value in slots.items():
-        setattr(twin, name, value)
+    slots: dict[str, typing.Any] | None = None
+    two_parts: bool = (
+        isinstance(state, tuple)
+        and len(typing.cast('typing.Sized', state)) == 2
+    )
+    if two_parts:
+        state, slots = typing.cast('tuple[typing.Any, typing.Any]', state)
+    if state is not None:
+        vars(twin).update(state)
+    if slots is not None:
+        for name, value in slots.items():
+            setattr(twin, name, value)
 
 
 def _reduces_through_own_hook(cls: type) -> bool:
@@ -398,11 +408,15 @@ def _default_reduce_path_only(function: _CopyHook) -> _CopyHook:
 #: travels with a saved state this way, so a copied or unpickled lock
 #: starts without a response client and can never share one. Each entry
 #: pairs the client with a weak reference to its lock, see
-#: `RedisLock._response_client`. Every read, write and removal is one
-#: dictionary operation on the lock's own key, so the registry needs no
-#: lock of its own (which a forked child would have to reinitialise).
-#: Deriving and closing one lock's client is still serialised by that
-#: lock's state lock, see `RedisLock._get_response_client`.
+#: `_registered_response_client`. The library stores and clears an
+#: entry with `_register_response_client` and never by assigning to the
+#: lock, because an assignment runs a subclass's ``__setattr__``, which
+#: may put the value in the instance dictionary after all. Every read,
+#: write and removal is one dictionary operation on the lock's own key,
+#: so the registry needs no lock of its own (which a forked child would
+#: have to reinitialise). Deriving and closing one lock's client is
+#: still serialised by that lock's state lock, see
+#: `RedisLock._get_response_client`.
 _response_clients: dict[
     int,
     tuple[weakref.ReferenceType[RedisLock], redis.client.Redis],
@@ -432,6 +446,53 @@ def _forget_response_client(
     ) = _response_clients.get(key)
     if entry is not None and entry[0] is reference:
         _response_clients.pop(key, None)
+
+
+def _registered_response_client(lock: RedisLock) -> redis.client.Redis | None:
+    """Return the response client `_response_clients` holds for ``lock``.
+
+    An entry counts only while its weak reference still names this very
+    lock, so an entry found under a reused identity belongs to nobody.
+
+    Args:
+        lock: The lock to look up.
+
+    Returns:
+        The client, or `None` when ``lock`` has none.
+    """
+    entry: (
+        tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
+    ) = _response_clients.get(id(lock))
+    if entry is None or entry[0]() is not lock:
+        return None
+    return entry[1]
+
+
+def _register_response_client(
+    lock: RedisLock,
+    response_client: redis.client.Redis | None,
+) -> None:
+    """Store, replace or clear the response client of ``lock``.
+
+    Nothing is assigned on the lock, so no ``__setattr__`` of a subclass
+    runs and nothing lands in the instance dictionary.
+
+    Args:
+        lock: The lock the client belongs to.
+        response_client: The client to keep, or `None` to drop the
+            entry without closing anything.
+    """
+    key: int = id(lock)
+    if response_client is None:
+        _response_clients.pop(key, None)
+        return
+    _response_clients[key] = (
+        weakref.ref(
+            lock,
+            functools.partial(_forget_response_client, key),
+        ),
+        response_client,
+    )
 
 
 def _keep_first_error(
@@ -1259,7 +1320,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         self.subscription_connection_factory = subscription_connection_factory
         self._subscription_client = None
         self._subscription_pid = None
-        self._response_client = None
+        # Not an assignment: the response client never passes through a
+        # subclass's ``__setattr__``, see `_register_response_client`.
+        _register_response_client(self, None)
         # Guarded by the base class's `_state_lock` (created in
         # `super().__init__` below) from the moment a worker thread can
         # exist; only the constructor may assign without holding it.
@@ -1394,9 +1457,14 @@ class RedisLock(utils.LockBase['RedisLock']):
             restored['connection'] = None
         # The fork hook reads both Python locks of every registered
         # lock, so a twin without them stays unregistered, as a lock
-        # restored without the constructor was in 4.4.2.
+        # restored without the constructor was in 4.4.2. The registry is
+        # a set, and a class that defines ``__eq__`` without
+        # ``__hash__`` cannot be put in one. Its twin stays unregistered
+        # as well, like every copy was in 4.4.2, instead of failing the
+        # copy on the `TypeError` of the hash.
         if '_state_lock' in restored and '_mode_lock' in restored:
-            utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+            with contextlib.suppress(TypeError):
+                utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
 
     @_default_reduce_path_only
     def __copy__(self) -> RedisLock:
@@ -1969,30 +2037,21 @@ class RedisLock(utils.LockBase['RedisLock']):
         under this lock's identity and never in the instance dictionary,
         so a saved or copied state does not carry it. An entry counts
         only while its weak reference still names this very lock.
+
+        The methods of this class store and clear the client with
+        `_register_response_client` and never assign to this property:
+        an assignment goes through ``__setattr__``, and a subclass that
+        overrides it to fill the instance dictionary would put the
+        client there.
         """
-        entry: (
-            tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
-        ) = _response_clients.get(id(self))
-        if entry is None or entry[0]() is not self:
-            return None
-        return entry[1]
+        return _registered_response_client(self)
 
     @_response_client.setter
     def _response_client(
         self,
         response_client: redis.client.Redis | None,
     ) -> None:
-        key: int = id(self)
-        if response_client is None:
-            _response_clients.pop(key, None)
-            return
-        _response_clients[key] = (
-            weakref.ref(
-                self,
-                functools.partial(_forget_response_client, key),
-            ),
-            response_client,
-        )
+        _register_response_client(self, response_client)
 
     def _get_response_client(
         self,
@@ -2055,7 +2114,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         with self._state_lock:
             existing: redis.client.Redis | None = self._response_client
             if existing is None:
-                self._response_client = response_client
+                _register_response_client(self, response_client)
                 return response_client
         # Another thread derived one first; keep that one.
         response_client.close()
@@ -2069,7 +2128,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         """Close the response client, folding failures like the rest."""
         with self._state_lock:
             response_client: redis.client.Redis | None = self._response_client
-            self._response_client = None
+            _register_response_client(self, None)
         if response_client is not None:
             try:
                 response_client.close()
@@ -5105,7 +5164,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             first_error = self._close_response_client(first_error)
         else:
             with self._state_lock:
-                self._response_client = None
+                _register_response_client(self, None)
 
         # Only close connections we created ourselves; caller-supplied ones
         # are left untouched. Clear it even when closing fails so a later

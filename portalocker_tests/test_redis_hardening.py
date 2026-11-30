@@ -2250,3 +2250,273 @@ def test_copy_of_a_subclass_without_state_restores_nothing(
     assert type(twin) is _NoStateRedisLock
     assert vars(twin) == {}
     assert _NoStateRedisLock.restored == 0
+
+
+# --- three more subclass shapes that worked on 4.4.2 ------------------------
+
+
+class _SetattrDictStateRedisLock(_ReleasedDictStateRedisLock):
+    """Dictionary state hooks and a ``__setattr__`` that fills ``__dict__``.
+
+    Every assignment on an instance lands in the instance dictionary,
+    also an assignment to a name the class defines as a property.
+    """
+
+    #: The name of every assignment made on an instance, in order.
+    assigned: typing.ClassVar[list[str]] = []
+
+    def __setattr__(self, name: str, value: typing.Any) -> None:
+        type(self).assigned.append(name)
+        vars(self)[name] = value
+
+
+@pytest.mark.parametrize('state', ['probed', 'fenced', 'self-checked'])
+def test_setattr_dict_subclass_pickles_next_to_a_live_response_client(
+    state: str,
+) -> None:
+    """A ``__setattr__`` of the subclass never receives the response client.
+
+    On 4.4.2 such a subclass pickled in every lock state, because the
+    library assigned nothing unpicklable besides the values its
+    ``__getstate__`` clears.
+    """
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    lock: _SetattrDictStateRedisLock = _SetattrDictStateRedisLock(
+        channel if state == 'probed' else str(random.random()),
+        connection=second,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        fencing=state == 'fenced',
+        self_check_interval=0.1 if state == 'self-checked' else None,
+        interrupt_on_lost=False,
+    )
+    holder.acquire()
+    try:
+        if state == 'probed':
+            lock.probe(timeout=1)
+        else:
+            lock.acquire(timeout=1)
+        if state == 'self-checked':
+            # A passed self-check moves the deadline of the next one.
+            deadline: float = lock._next_self_check
+            assert _wait_for(
+                lambda: lock._next_self_check > deadline or lock.lost
+            )
+            assert not lock.lost
+
+        # The payload is this test's own lock, pickled one line earlier.
+        payload: bytes = pickle.dumps(lock)
+        twin: _SetattrDictStateRedisLock = pickle.loads(payload)  # noqa: S301
+
+        assert '_response_client' not in vars(lock)
+        assert lock._response_client is not None
+        assert twin._response_client is None
+        assert twin.holder_id == lock.holder_id
+        if state == 'probed':
+            assert copy.deepcopy(lock)._response_client is None
+    finally:
+        lock.release()
+        holder.release()
+
+
+def test_response_client_never_passes_through_a_subclass_setattr() -> None:
+    """One lock keeps one response client, whatever ``__setattr__`` does.
+
+    The client stays out of the instance dictionary from the constructor
+    to `release`, every probe reads on the same one, a twin starts
+    without one and `release` closes it.
+    """
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    _SetattrDictStateRedisLock.assigned.clear()
+    lock: _SetattrDictStateRedisLock = _SetattrDictStateRedisLock(
+        channel,
+        connection=second,
+        unavailable_timeout=0.5,
+        interrupt_on_lost=False,
+    )
+    closed: list[client.Redis] = []
+    holder.acquire()
+    try:
+        assert '_response_client' not in vars(lock)
+
+        lock.probe(timeout=1)
+        response_client: client.Redis | None = lock._response_client
+        assert response_client is not None
+        lock.probe(timeout=1)
+        assert lock._response_client is response_client
+        assert redis._response_clients[id(lock)][1] is response_client
+        assert copy.copy(lock)._response_client is None
+
+        close: typing.Callable[[], None] = response_client.close
+
+        def recording_close() -> None:
+            closed.append(response_client)
+            close()
+
+        setattr(response_client, 'close', recording_close)  # noqa: B010
+        lock.release()
+
+        assert closed == [response_client]
+        assert id(lock) not in redis._response_clients
+        assert '_response_client' not in vars(lock)
+        assert '_response_client' not in _SetattrDictStateRedisLock.assigned
+    finally:
+        lock.release()
+        holder.release()
+
+
+class _SlotStateOnlyRedisLock(redis.RedisLock):
+    """Hands out its slot value and no instance dictionary."""
+
+    __slots__ = ('extra',)
+    extra: str
+
+    def __getstate__(self) -> tuple[None, dict[str, str]]:
+        return None, {'extra': self.extra}
+
+
+class _DictStateOnlyRedisLock(redis.RedisLock):
+    """Hands out its instance dictionary and no slot values."""
+
+    __slots__ = ('extra',)
+    extra: str
+
+    def __getstate__(self) -> tuple[dict[str, typing.Any], None]:
+        return dict(vars(self)), None
+
+
+class _PairsStateRedisLock(redis.RedisLock):
+    """Hands out three name and value pairs, which is no two-part state."""
+
+    def __getstate__(self) -> tuple[tuple[str, typing.Any], ...]:
+        return (
+            ('channel', self.channel),
+            ('timeout', self.timeout),
+            ('flags', self.flags),
+        )
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_restores_slots_from_a_state_without_a_dictionary(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A dictionary part of `None` is left alone, as ``copy`` reads it.
+
+    On 4.4.2 the twin of such a subclass had the slot value and an
+    empty instance dictionary.
+    """
+    lock: _SlotStateOnlyRedisLock = _SlotStateOnlyRedisLock(
+        str(random.random())
+    )
+    lock.extra = 'spam'
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert isinstance(twin, _SlotStateOnlyRedisLock)
+    assert twin.extra == 'spam'
+    assert vars(twin) == {}
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_restores_the_dictionary_from_a_state_without_slots(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A slot part of `None` is left alone, as ``copy`` reads it."""
+    lock: _DictStateOnlyRedisLock = _DictStateOnlyRedisLock(
+        str(random.random())
+    )
+    lock.extra = 'spam'
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert isinstance(twin, _DictStateOnlyRedisLock)
+    assert twin.channel == lock.channel
+    assert set(vars(twin)) == set(vars(lock))
+    assert not hasattr(twin, 'extra')
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_reads_only_a_pair_as_a_two_part_state(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A tuple of another length updates the dictionary, as in ``copy``."""
+    lock: _PairsStateRedisLock = _PairsStateRedisLock(
+        str(random.random()),
+        timeout=0.25,
+    )
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert vars(twin) == {
+        'channel': lock.channel,
+        'timeout': 0.25,
+        'flags': lock.flags,
+    }
+
+
+class _UnhashableRedisLock(redis.RedisLock):
+    """Skips the base constructor and compares by channel without a hash.
+
+    Defining ``__eq__`` alone sets ``__hash__`` to `None`. The base
+    constructor registers the lock in a set, so only a subclass that
+    fills in its attributes by hand could be built this way on 4.4.2.
+    """
+
+    def __init__(self, channel: str, connection: client.Redis) -> None:
+        template: redis.RedisLock = redis.RedisLock(
+            channel,
+            connection=connection,
+            interrupt_on_lost=False,
+        )
+        vars(self).update(vars(template))
+        self._state_lock = threading.RLock()
+        self._mode_lock = threading.Lock()
+
+    def __eq__(self, other: object) -> bool:
+        return (
+            isinstance(other, _UnhashableRedisLock)
+            and other.channel == self.channel
+        )
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_of_an_unhashable_lock_returns_a_working_twin(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A class that cannot be hashed is copied, as ``copy.copy`` did on 4.4.2.
+
+    The twin stays out of the fork hook's set, where a lock that never
+    ran the base constructor was not registered on 4.4.2 either.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: _UnhashableRedisLock = _UnhashableRedisLock(
+        str(random.random()),
+        decoding,
+    )
+    with pytest.raises(TypeError):
+        hash(lock)
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert type(twin) is _UnhashableRedisLock
+    assert twin.connection is decoding
+    assert all(member is not twin for member in list(utils._live_locks))
+    twin.acquire()
+    try:
+        assert twin._get_subscriber_count(decoding) == 1
+    finally:
+        twin.release()
