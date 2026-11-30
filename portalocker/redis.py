@@ -1018,6 +1018,23 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
+    # The four attributes below did not exist in 4.4.2. Each has a class
+    # level default, so an instance that never ran this constructor (a
+    # subclass restoring a saved instance dictionary in `__setstate__`,
+    # as it could in 4.4.2) reads the idle value instead of raising
+    # `AttributeError` on the worker thread or in `release`.
+    #: The private client that probe and self-check replies are read
+    #: on, or `None` until `_get_response_client` derives it.
+    _response_client: redis.client.Redis | None = None
+    #: The nonce the liveness check in flight is waiting for, or `None`.
+    #: See `_await_own_echo`.
+    _expected_ping_nonce: str | None = None
+    #: The nonce `_on_channel_message` recorded when the ping of that
+    #: check arrived through the held subscription, or `None`.
+    _seen_ping_nonce: str | None = None
+    #: Whether this acquire already warned about a silent foreign
+    #: subscriber. See `_warn_foreign_subscribers`.
+    _foreign_subscribers_warned: bool = False
 
     DEFAULT_REDIS_KWARGS: typing.ClassVar[dict[str, typing.Any]] = dict(
         health_check_interval=10,
@@ -1107,7 +1124,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         self.subscription_connection_factory = subscription_connection_factory
         self._subscription_client = None
         self._subscription_pid = None
-        self._response_client: redis.client.Redis | None = None
+        self._response_client = None
         # Guarded by the base class's `_state_lock` (created in
         # `super().__init__` below) from the moment a worker thread can
         # exist; only the constructor may assign without holding it.
@@ -1121,9 +1138,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         # comparison runs under `_state_lock`. The one read outside it
         # is the gate at the top of `_on_channel_message`, which
         # explains why that is safe. See `_await_own_echo`.
-        self._expected_ping_nonce: str | None = None
-        self._seen_ping_nonce: str | None = None
-        self._foreign_subscribers_warned: bool = False
+        self._expected_ping_nonce = None
+        self._seen_ping_nonce = None
+        self._foreign_subscribers_warned = False
         # Guards every `mode` and `writer_elected` transition made once
         # a subscription can exist. Only the constructor runs strictly
         # before any worker thread, so only these two assignments above

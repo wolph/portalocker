@@ -1415,6 +1415,77 @@ def test_decode_frame_honours_the_callers_bound() -> None:
     assert redis._decode_frame(payload, 6000) == {'pad': 'x' * 5000}
 
 
+#: Instance attributes `RedisLock.__init__` sets that 4.4.2 did not have.
+_ATTRIBUTES_NEWER_THAN_4_4_2: frozenset[str] = frozenset(
+    {
+        '_expected_ping_nonce',
+        '_seen_ping_nonce',
+        '_response_client',
+        '_foreign_subscribers_warned',
+    }
+)
+
+
+class _DictStateRedisLock(redis.RedisLock):
+    """Restores a saved instance dictionary without the constructor."""
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        vars(self).update(state)
+        self._state_lock = threading.RLock()
+        self._mode_lock = threading.Lock()
+
+
+def test_lock_restored_from_a_released_state_keeps_working() -> None:
+    """A lock rebuilt from the attributes 4.4.2 had is a working lock.
+
+    A subclass that saves its instance dictionary and restores it in
+    ``__setstate__``, without the constructor, hands the lock exactly
+    the attributes that existed when the state was saved. A state
+    written by 4.4.2 has none of the attributes added since, and every
+    ping, probe and release must still work without them.
+    """
+    decoding, _raw = _fake_server_pair()
+    channel: str = str(random.random())
+    template: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=decoding,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        interrupt_on_lost=False,
+    )
+    assert set(vars(template)) >= _ATTRIBUTES_NEWER_THAN_4_4_2
+    state: dict[str, typing.Any] = {
+        name: value
+        for name, value in vars(template).items()
+        if name not in _ATTRIBUTES_NEWER_THAN_4_4_2
+        and name not in ('_state_lock', '_mode_lock')
+    }
+    lock: _DictStateRedisLock = _DictStateRedisLock.__new__(
+        _DictStateRedisLock
+    )
+    lock.__setstate__(state)
+    prober: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=decoding,
+        unavailable_timeout=0.5,
+    )
+
+    lock.acquire()
+    try:
+        # A foreign ping, then the lock's own probe on its response client.
+        holders: list[redis.RedisLockHolder] = prober.probe(timeout=1)
+        assert [h.holder_id for h in holders] == [lock.holder_id]
+        assert [h.holder_id for h in lock.probe(timeout=1)] == [lock.holder_id]
+        with pytest.raises(exceptions.AlreadyLocked):
+            prober.acquire(timeout=0.3, fail_when_locked=True)
+        assert not lock.lost
+        lock.ensure_held()
+    finally:
+        prober.release()
+        lock.release()
+    assert not lock.lost
+
+
 class _ReleasedReplyRedisLock(redis.RedisLock):
     """Replaces the public ping hook and answers in the 4.4.2 reply shape.
 
