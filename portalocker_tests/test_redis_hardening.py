@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import _thread
 import copy
+import copyreg
+import gc
 import json
 import logging
 import os
@@ -31,6 +33,7 @@ import random
 import threading
 import time
 import typing
+import weakref
 
 import fakeredis
 import pytest
@@ -1416,12 +1419,48 @@ def test_decode_frame_honours_the_callers_bound() -> None:
 
 
 #: Instance attributes `RedisLock.__init__` sets that 4.4.2 did not have.
+#: Each holds `None` or a bool, so a saved instance dictionary pickles
+#: with them. The private response client is deliberately not among
+#: them: it lives outside the instance dictionary.
 _ATTRIBUTES_NEWER_THAN_4_4_2: frozenset[str] = frozenset(
     {
         '_expected_ping_nonce',
         '_seen_ping_nonce',
-        '_response_client',
         '_foreign_subscribers_warned',
+    }
+)
+#: The instance dictionary of a new 4.4.2 lock, by name. The first
+#: `release` adds ``pubsub``, which is a class attribute until then.
+_ATTRIBUTES_OF_4_4_2: frozenset[str] = frozenset(
+    {
+        'channel',
+        'check_interval',
+        'close_connection',
+        'connection',
+        'fail_when_locked',
+        'fencing',
+        'flags',
+        'holder_id',
+        'interrupt_on_lost',
+        'mode',
+        'on_lost',
+        'redis_kwargs',
+        'self_check_interval',
+        'subscription_connection_factory',
+        'thread',
+        'thread_sleep_time',
+        'timeout',
+        'unavailable_timeout',
+        'writer_elected',
+        '_fence_token',
+        '_interrupt_on_lost_set',
+        '_lock_state',
+        '_lost_error',
+        '_mode_lock',
+        '_next_self_check',
+        '_state_lock',
+        '_subscription_client',
+        '_subscription_pid',
     }
 )
 
@@ -1453,7 +1492,9 @@ def test_lock_restored_from_a_released_state_keeps_working() -> None:
         unavailable_timeout=0.5,
         interrupt_on_lost=False,
     )
-    assert set(vars(template)) >= _ATTRIBUTES_NEWER_THAN_4_4_2
+    assert set(vars(template)) == (
+        _ATTRIBUTES_OF_4_4_2 | _ATTRIBUTES_NEWER_THAN_4_4_2
+    )
     state: dict[str, typing.Any] = {
         name: value
         for name, value in vars(template).items()
@@ -1593,3 +1634,619 @@ def test_long_channel_passes_self_checks_and_a_fenced_acquire(
         assert not lock.lost
     finally:
         lock.release()
+
+
+# --- copies and pickles of subclasses, as 4.4.2 made them -------------------
+
+
+def _decoding_clients(count: int) -> list[client.Redis]:
+    """Return ``count`` decoding clients on one fake server."""
+    server: fakeredis.FakeServer = fakeredis.FakeServer()
+    return [
+        fakeredis.FakeStrictRedis(server=server, decode_responses=True)
+        for _ in range(count)
+    ]
+
+
+class _ReleasedDictStateRedisLock(redis.RedisLock):
+    """Ships its instance dictionary the way a 4.4.2 subclass had to.
+
+    The two thread locks are dropped and the four live objects are
+    cleared, which were the only unpicklable values of a 4.4.2 lock.
+    """
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        state: dict[str, typing.Any] = dict(vars(self))
+        for name in ('_state_lock', '_mode_lock'):
+            state.pop(name, None)
+        for name in ('connection', 'thread', 'pubsub', '_subscription_client'):
+            state[name] = None
+        return state
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        vars(self).update(state)
+        self._state_lock = threading.RLock()
+        self._mode_lock = threading.Lock()
+
+
+@pytest.mark.parametrize('protocol', _PICKLE_PROTOCOLS)
+@pytest.mark.parametrize('held', [False, True], ids=['idle', 'held'])
+def test_dict_state_subclass_pickles_next_to_a_live_response_client(
+    protocol: int, held: bool
+) -> None:
+    """A probe or a fenced acquire leaves nothing unpicklable behind.
+
+    Both derive the private response client. On 4.4.2 nothing of the
+    kind existed, so a subclass that saved its instance dictionary
+    pickled in every lock state.
+    """
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    lock: _ReleasedDictStateRedisLock = _ReleasedDictStateRedisLock(
+        str(random.random()) if held else channel,
+        connection=second,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        fencing=held,
+        interrupt_on_lost=False,
+    )
+    holder.acquire()
+    try:
+        if held:
+            lock.acquire(timeout=1)
+        else:
+            holders: list[redis.RedisLockHolder] = lock.probe(timeout=1)
+            assert [h.holder_id for h in holders] == [holder.holder_id]
+        assert lock._response_client is not None
+
+        # The payload is this test's own lock, pickled one line earlier.
+        payload: bytes = pickle.dumps(lock, protocol)
+        twin: _ReleasedDictStateRedisLock = pickle.loads(payload)  # noqa: S301
+
+        assert b'_response_client' not in payload
+        assert twin._response_client is None
+        # The state travelled as the subclass wrote it, as on 4.4.2.
+        assert twin.holder_id == lock.holder_id
+        assert twin.channel == lock.channel
+        assert lock._response_client is not None
+        if held:
+            assert not lock.lost
+            lock.ensure_held()
+    finally:
+        lock.release()
+        holder.release()
+
+
+def test_idle_dict_state_subclass_deep_copies_after_a_probe() -> None:
+    """The response client of an idle lock does not stop a deep copy."""
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    lock: _ReleasedDictStateRedisLock = _ReleasedDictStateRedisLock(
+        channel,
+        connection=second,
+        unavailable_timeout=0.5,
+        interrupt_on_lost=False,
+    )
+    holder.acquire()
+    try:
+        lock.probe(timeout=1)
+        assert lock._response_client is not None
+
+        twin: _ReleasedDictStateRedisLock = copy.deepcopy(lock)
+
+        assert twin._response_client is None
+        assert lock._response_client is not None
+    finally:
+        lock.release()
+        holder.release()
+
+
+#: The connection each rebuilt lock gets, by channel. A reduce hook can
+#: only ship values that survive a deep copy, and a connection does not.
+_REBUILD_CONNECTIONS: dict[str, client.Redis] = {}
+#: Every lock `_rebuild_lock` built, in order.
+_REBUILT: list[redis.RedisLock] = []
+
+
+def _rebuild_lock(
+    lock_type: type[redis.RedisLock], channel: str
+) -> redis.RedisLock:
+    """Build a lock the way a subclass's own reduce hook asks for."""
+    lock: redis.RedisLock = lock_type(
+        channel,
+        connection=_REBUILD_CONNECTIONS[channel],
+        unavailable_timeout=0.5,
+        interrupt_on_lost=False,
+    )
+    _REBUILT.append(lock)
+    return lock
+
+
+class _ReduceRedisLock(redis.RedisLock):
+    """Rebuilds from its channel through ``__reduce__``."""
+
+    def __reduce__(self) -> tuple[typing.Any, ...]:
+        return _rebuild_lock, (type(self), self.channel)
+
+
+class _ReduceExRedisLock(redis.RedisLock):
+    """Rebuilds from its channel through ``__reduce_ex__``."""
+
+    def __reduce_ex__(self, protocol: typing.SupportsIndex) -> typing.Any:
+        del protocol
+        return _rebuild_lock, (type(self), self.channel)
+
+
+class _ReduceAndConfigStateRedisLock(redis.RedisLock):
+    """Describes itself in ``__getstate__`` and rebuilds in ``__reduce__``."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return {'channel': self.channel}
+
+    def __reduce__(self) -> tuple[typing.Any, ...]:
+        return _rebuild_lock, (type(self), self.__getstate__()['channel'])
+
+
+@pytest.fixture
+def rebuilt_locks() -> typing.Iterator[list[redis.RedisLock]]:
+    """The locks `_rebuild_lock` builds during one test."""
+    _REBUILT.clear()
+    _REBUILD_CONNECTIONS.clear()
+    yield _REBUILT
+    for lock in _REBUILT:
+        lock.release()
+    _REBUILT.clear()
+    _REBUILD_CONNECTIONS.clear()
+
+
+@pytest.mark.parametrize(
+    'lock_type',
+    [_ReduceRedisLock, _ReduceExRedisLock, _ReduceAndConfigStateRedisLock],
+)
+@pytest.mark.parametrize('held', [False, True], ids=['idle', 'held'])
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_of_a_subclass_with_its_own_reduce_hook_goes_through_it(
+    rebuilt_locks: list[redis.RedisLock],
+    lock_type: type[redis.RedisLock],
+    held: bool,
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """The subclass's reduce hook builds the twin, idle or held.
+
+    That is how ``copy.copy`` and ``copy.deepcopy`` treated such a
+    subclass on 4.4.2: the hook decides what the twin is, and the twin
+    it returns is handed back untouched.
+    """
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    _REBUILD_CONNECTIONS[channel] = second
+    lock: redis.RedisLock = lock_type(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    if held:
+        lock.acquire()
+    try:
+        twin: redis.RedisLock = operation(lock)
+
+        assert rebuilt_locks == [twin]
+        assert type(twin) is lock_type
+        assert twin.connection is second
+        assert twin.pubsub is None
+        if held:
+            with pytest.raises(exceptions.AlreadyLocked):
+                twin.acquire(timeout=0.3, fail_when_locked=True)
+            assert not lock.lost
+            lock.ensure_held()
+        else:
+            twin.acquire()
+            assert twin._get_subscriber_count(second) == 1
+    finally:
+        lock.release()
+
+
+class _TaggedDictStateRedisLock(_ReleasedDictStateRedisLock):
+    """A dictionary-state subclass with mutable attributes of its own."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.tags: list[str] = ['spam']
+        self.meta: dict[str, dict[str, str]] = {'owner': {'team': 'eggs'}}
+
+
+class _Job:
+    """Holds a lock and one of the lock's own lists under a second name."""
+
+    def __init__(self, lock: _TaggedDictStateRedisLock) -> None:
+        self.lock: _TaggedDictStateRedisLock = lock
+        self.same_tags: list[str] = lock.tags
+
+
+def test_deepcopy_of_a_state_hook_subclass_is_deep() -> None:
+    """A deep copy copies the state the subclass hands out, as on 4.4.2.
+
+    The twin shares no mutable value with the original, and the memo
+    keeps an object that is referenced twice a single object in the
+    clone. The twin still is a holder of its own.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: _TaggedDictStateRedisLock = _TaggedDictStateRedisLock(
+        str(random.random()),
+        connection=decoding,
+        interrupt_on_lost=False,
+    )
+
+    twin: _TaggedDictStateRedisLock = copy.deepcopy(lock)
+
+    assert twin.tags == ['spam']
+    assert twin.tags is not lock.tags
+    assert twin.meta['owner'] is not lock.meta['owner']
+    assert twin.redis_kwargs is not lock.redis_kwargs
+    twin.tags.append('ham')
+    twin.redis_kwargs['db'] = 7
+    assert lock.tags == ['spam']
+    assert 'db' not in lock.redis_kwargs
+    assert twin.holder_id != lock.holder_id
+    assert twin._state_lock is not lock._state_lock
+
+    job: _Job = _Job(lock)
+    clone: _Job = copy.deepcopy(job)
+
+    assert clone.lock is not lock
+    assert clone.lock.tags is not lock.tags
+    assert clone.same_tags is clone.lock.tags
+    # The twin is a working lock once it has a connection of its own.
+    twin.connection = decoding
+    twin.acquire()
+    try:
+        assert twin._get_subscriber_count(decoding) == 1
+    finally:
+        twin.release()
+
+
+def test_deepcopy_of_the_base_class_shares_only_the_connection() -> None:
+    """The base class deep-copies its configuration and keeps the client."""
+    decoding, _raw = _fake_server_pair()
+    kwargs: dict[str, typing.Any] = {'client_name': 'spam'}
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=decoding,
+        redis_kwargs=kwargs,
+        flags=portalocker.LockFlags.SHARED,
+    )
+
+    twin: redis.RedisLock = copy.deepcopy(lock)
+
+    assert twin.redis_kwargs == lock.redis_kwargs
+    assert twin.redis_kwargs is not lock.redis_kwargs
+    assert twin.connection is decoding
+    assert twin.holder_id != lock.holder_id
+    assert twin._state_lock is not lock._state_lock
+    assert twin._mode_lock is not lock._mode_lock
+    lock.acquire()
+    try:
+        twin.acquire()
+        try:
+            assert lock._get_subscriber_count(decoding) == 2
+        finally:
+            twin.release()
+    finally:
+        lock.release()
+
+
+class _OwnCopyRedisLock(redis.RedisLock):
+    """Has a ``__copy__`` of its own, which a deep copy must not call."""
+
+    def __copy__(self) -> _OwnCopyRedisLock:
+        raise AssertionError('a deep copy went through __copy__')
+
+
+def test_deepcopy_does_not_call_a_subclass_copy() -> None:
+    """``copy.deepcopy`` never dispatched to ``__copy__`` on 4.4.2."""
+    decoding, _raw = _fake_server_pair()
+    lock: _OwnCopyRedisLock = _OwnCopyRedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+
+    twin: _OwnCopyRedisLock = copy.deepcopy(lock)
+
+    assert type(twin) is _OwnCopyRedisLock
+    assert twin.connection is decoding
+    assert twin.holder_id != lock.holder_id
+
+
+def test_copy_hooks_exist_only_on_the_default_reduce_path() -> None:
+    """A class with its own reduce hook has no copy hook to find.
+
+    ``copy.copy`` and ``copy.deepcopy`` look the hooks up with
+    ``getattr``, on the class and on the instance. Finding none is what
+    sends them to the reduce hook.
+    """
+    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+    reducing: _ReduceRedisLock = _ReduceRedisLock(str(random.random()))
+
+    assert isinstance(redis.RedisLock.__copy__(lock), redis.RedisLock)
+    assert isinstance(lock.__deepcopy__({}), redis.RedisLock)
+    for lock_type in (
+        _ReduceRedisLock,
+        _ReduceExRedisLock,
+        _ReduceAndConfigStateRedisLock,
+    ):
+        assert not hasattr(lock_type, '__copy__')
+        assert not hasattr(lock_type, '__deepcopy__')
+    assert not hasattr(reducing, '__copy__')
+    with pytest.raises(AttributeError, match='own reduce hook'):
+        reducing.__deepcopy__({})
+
+
+class _CopyregRedisLock(redis.RedisLock):
+    """Has no hook of its own: a test registers a reducer for it."""
+
+
+def _reduce_copyreg_lock(lock: _CopyregRedisLock) -> tuple[typing.Any, ...]:
+    return _rebuild_lock, (type(lock), lock.channel)
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_of_a_class_with_a_copyreg_reducer_goes_through_it(
+    rebuilt_locks: list[redis.RedisLock],
+    monkeypatch: pytest.MonkeyPatch,
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A reducer in ``copyreg.dispatch_table`` builds the twin, as on 4.4.2."""
+    assert hasattr(_CopyregRedisLock, '__copy__')
+    monkeypatch.setitem(
+        copyreg.dispatch_table,
+        _CopyregRedisLock,
+        _reduce_copyreg_lock,
+    )
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    _REBUILD_CONNECTIONS[channel] = second
+    lock: _CopyregRedisLock = _CopyregRedisLock(
+        channel,
+        connection=first,
+        interrupt_on_lost=False,
+    )
+    lock.acquire()
+    try:
+        twin: redis.RedisLock = operation(lock)
+
+        assert not hasattr(_CopyregRedisLock, '__copy__')
+        assert rebuilt_locks == [twin]
+        assert twin.connection is second
+        assert not lock.lost
+        lock.ensure_held()
+    finally:
+        lock.release()
+
+
+def test_response_client_is_kept_off_the_instance() -> None:
+    """The response client is found by lock identity, not in the state."""
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+
+    response_client: client.Redis = lock._get_response_client(decoding)
+
+    assert lock._response_client is response_client
+    assert '_response_client' not in vars(lock)
+    assert redis._response_clients[id(lock)][1] is response_client
+    assert copy.copy(lock)._response_client is None
+    assert copy.deepcopy(lock)._response_client is None
+    lock.release()
+    assert id(lock) not in redis._response_clients
+    assert lock._response_client is None
+
+
+def test_response_client_entry_of_another_lock_is_not_used() -> None:
+    """An entry found under a reused identity belongs to nobody."""
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+    other: redis.RedisLock = redis.RedisLock(str(random.random()))
+    stale: weakref.ReferenceType[redis.RedisLock] = weakref.ref(other)
+    redis._response_clients[id(lock)] = (stale, decoding)
+    try:
+        assert lock._response_client is None
+        # The callback of a different entry leaves this one alone.
+        redis._forget_response_client(id(lock), weakref.ref(lock))
+        assert redis._response_clients[id(lock)][0] is stale
+        redis._forget_response_client(id(lock), stale)
+        assert id(lock) not in redis._response_clients
+    finally:
+        redis._response_clients.pop(id(lock), None)
+
+
+class _UnreleasedRedisLock(redis.RedisLock):
+    """A lock whose finaliser never reaches `release`."""
+
+    def __del__(self) -> None:
+        return None
+
+
+def test_response_client_entry_dies_with_an_unreleased_lock() -> None:
+    """A lock collected without a release leaves no entry behind."""
+    decoding, _raw = _fake_server_pair()
+    lock: _UnreleasedRedisLock = _UnreleasedRedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+    response_client: client.Redis = lock._get_response_client(decoding)
+    key: int = id(lock)
+    assert key in redis._response_clients
+
+    del lock
+    # More than one pass, because PyPy runs the weak reference callback
+    # of a collected object some time after the collection itself.
+    for _ in range(3):
+        gc.collect()
+
+    assert key not in redis._response_clients
+    response_client.close()
+    response_client.connection_pool.disconnect()
+
+
+class _ConfigStateOnlyRedisLock(redis.RedisLock):
+    """Hands out its configuration and restores it by the default."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return {'channel': self.channel, 'timeout': self.timeout}
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_adds_nothing_to_the_state_a_subclass_hands_out(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """The twin holds what the subclass's state held, as on 4.4.2.
+
+    Such a twin is not a working lock, and it was not one on 4.4.2. It
+    is what the subclass asked for, and it stays out of the fork hook,
+    which needs the two Python locks it does not have.
+    """
+    lock: _ConfigStateOnlyRedisLock = _ConfigStateOnlyRedisLock(
+        str(random.random()),
+        timeout=0.25,
+    )
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert vars(twin) == {'channel': lock.channel, 'timeout': 0.25}
+    assert twin not in utils._live_locks
+
+
+class _SelfConnectingRedisLock(redis.RedisLock):
+    """Restores through the constructor with a connection of its own."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return {'channel': self.channel}
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        redis.RedisLock.__init__(
+            self,
+            state['channel'],
+            connection=_REBUILD_CONNECTIONS[state['channel']],
+        )
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_keeps_the_connection_a_subclass_setstate_made(
+    rebuilt_locks: list[redis.RedisLock],
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """Only the original's own connection is taken from a twin.
+
+    The original here would create its connection itself, and the twin
+    got one from ``__setstate__``. That one is the twin's to keep, as on
+    4.4.2.
+    """
+    del rebuilt_locks
+    decoding, _raw = _fake_server_pair()
+    channel: str = str(random.random())
+    _REBUILD_CONNECTIONS[channel] = decoding
+    lock: _SelfConnectingRedisLock = _SelfConnectingRedisLock(channel)
+    assert lock.close_connection
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert twin.connection is decoding
+    assert not twin.close_connection
+    assert twin.holder_id != lock.holder_id
+    twin.acquire()
+    try:
+        assert twin._get_subscriber_count(decoding) == 1
+    finally:
+        twin.release()
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_drops_a_live_connection_the_original_created(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A twin never holds a connection the original will close."""
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+    # What `get_connection` leaves on a lock that was given no connection.
+    lock.connection = decoding
+    assert lock.close_connection
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert twin.connection is None
+    assert lock.connection is decoding
+    lock.release()
+
+
+def test_deepcopy_leaves_no_entry_of_its_own_in_the_memo() -> None:
+    """What is handed over by reference is taken out of the memo again."""
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+    memo: dict[int, typing.Any] = {}
+
+    twin: redis.RedisLock = copy.deepcopy(lock, memo)
+
+    assert memo[id(lock)] is twin
+    for shared in (decoding, lock._state_lock, lock._mode_lock):
+        assert id(shared) not in memo
+
+
+def test_deepcopy_uses_a_connection_the_memo_already_copied() -> None:
+    """A connection the surrounding deep copy replaced is the twin's."""
+    first, second = _decoding_clients(2)
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=first,
+    )
+    memo: dict[int, typing.Any] = {id(first): second}
+
+    twin: redis.RedisLock = copy.deepcopy(lock, memo)
+
+    assert twin.connection is second
+    assert memo[id(first)] is second
+
+
+class _NoStateRedisLock(redis.RedisLock):
+    """Hands out no state at all and counts every restore."""
+
+    restored: typing.ClassVar[int] = 0
+
+    def __getstate__(self) -> None:
+        return None
+
+    def __setstate__(self, state: typing.Any) -> None:
+        del state
+        type(self).restored += 1
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_of_a_subclass_without_state_restores_nothing(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A ``__getstate__`` that returns `None` skips ``__setstate__``."""
+    _NoStateRedisLock.restored = 0
+    lock: _NoStateRedisLock = _NoStateRedisLock(str(random.random()))
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert type(twin) is _NoStateRedisLock
+    assert vars(twin) == {}
+    assert _NoStateRedisLock.restored == 0

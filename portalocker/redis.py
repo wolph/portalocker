@@ -111,7 +111,10 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import copy
+import copyreg
 import enum
+import functools
 import json
 import logging
 import os
@@ -122,6 +125,7 @@ import time
 import typing
 import uuid
 import warnings
+import weakref
 
 import redis.backoff
 import redis.client
@@ -288,7 +292,14 @@ def _slot_names(cls: type) -> list[str]:
 
 
 def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
-    """Apply `RedisLock._copy_state` output the way ``copy`` would."""
+    """Apply `RedisLock._copy_state` output the way ``copy`` would.
+
+    A state of `None` restores nothing and calls no ``__setstate__``,
+    which is how ``copy`` and ``pickle`` read a subclass's
+    ``__getstate__`` that returns `None`.
+    """
+    if state is None:
+        return
     setstate: typing.Any = getattr(twin, '__setstate__', None)
     if callable(setstate):
         setstate(state)
@@ -301,6 +312,126 @@ def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
     vars(twin).update(state)
     for name, value in slots.items():
         setattr(twin, name, value)
+
+
+def _reduces_through_own_hook(cls: type) -> bool:
+    """Report whether ``cls`` replaced the default reduce path.
+
+    True for a class that defines ``__reduce_ex__`` or ``__reduce__``,
+    and for a class with a reducer registered in
+    ``copyreg.dispatch_table``. Those are the hooks ``copy.copy`` and
+    ``copy.deepcopy`` consult for a class without ``__copy__`` and
+    ``__deepcopy__``, which is what `RedisLock` was up to 4.4.2.
+    """
+    return cls in copyreg.dispatch_table or any(
+        getattr(cls, name) is not getattr(RedisLock, name)
+        for name in ('__reduce_ex__', '__reduce__')
+    )
+
+
+class _DefaultReducePathHook:
+    """A copy hook that steps aside for a class with its own reduce hook.
+
+    `RedisLock.__copy__` and `RedisLock.__deepcopy__` are wrapped in
+    this descriptor. For `RedisLock` itself and for a subclass on the
+    default reduce path it hands out the wrapped method, like a plain
+    function would. For a subclass that reduces through its own hook
+    (see `_reduces_through_own_hook`) the lookup raises
+    ``AttributeError``, so the ``copy`` module finds no ``__copy__`` and
+    no ``__deepcopy__`` on that class and falls back to the reduce hook
+    itself. That is the dispatch such a subclass got in 4.4.2, where
+    `RedisLock` had neither method: the hook builds the twin, for an
+    idle and for a held lock, and nothing is added to it afterwards.
+    """
+
+    def __init__(self, function: typing.Callable[..., typing.Any]) -> None:
+        self._function: typing.Callable[..., typing.Any] = function
+        self._name: str = ''
+        self.__doc__ = function.__doc__
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        """Remember the method name for the ``AttributeError`` message."""
+        del owner
+        self._name = name
+
+    def __get__(self, instance: object | None, owner: type) -> typing.Any:
+        """Return the wrapped method, or hide it behind a reduce hook.
+
+        Args:
+            instance: The lock the attribute is read from, or `None`
+                for a read from the class.
+            owner: The class the attribute is read through.
+
+        Raises:
+            AttributeError: ``owner`` reduces through its own hook.
+        """
+        if _reduces_through_own_hook(owner):
+            raise AttributeError(
+                f'{owner.__name__!r} is copied through its own reduce '
+                f'hook and has no {self._name!r}'
+            )
+        function: typing.Any = self._function
+        return function.__get__(instance, owner)
+
+
+_CopyHook = typing.TypeVar(
+    '_CopyHook',
+    bound=typing.Callable[..., typing.Any],
+)
+
+
+def _default_reduce_path_only(function: _CopyHook) -> _CopyHook:
+    """Wrap a copy hook in `_DefaultReducePathHook`.
+
+    Typed as returning the method unchanged, so a type checker sees an
+    ordinary ``__copy__`` or ``__deepcopy__`` that a subclass can
+    override, while the class holds the descriptor at runtime.
+    """
+    return typing.cast('_CopyHook', _DefaultReducePathHook(function))
+
+
+#: The private response client of every lock that derived one, by the
+#: identity of the lock. It lives here and not on the lock, because a
+#: client holds thread locks and sockets, and a subclass that saves its
+#: instance dictionary (as it could in 4.4.2) must stay able to pickle
+#: and deep-copy that dictionary in every lock state. Nothing of it
+#: travels with a saved state this way, so a copied or unpickled lock
+#: starts without a response client and can never share one. Each entry
+#: pairs the client with a weak reference to its lock, see
+#: `RedisLock._response_client`. Every read, write and removal is one
+#: dictionary operation on the lock's own key, so the registry needs no
+#: lock of its own (which a forked child would have to reinitialise).
+#: Deriving and closing one lock's client is still serialised by that
+#: lock's state lock, see `RedisLock._get_response_client`.
+_response_clients: dict[
+    int,
+    tuple[weakref.ReferenceType[RedisLock], redis.client.Redis],
+] = {}
+
+
+def _forget_response_client(
+    key: int,
+    reference: weakref.ReferenceType[RedisLock],
+) -> None:
+    """Drop the registry entry of a lock that was collected unreleased.
+
+    The weak reference callback of an entry in `_response_clients`.
+    `RedisLock.release` closes and removes the client of a lock that is
+    released, also when ``__del__`` calls it. This callback covers the
+    lock that never got that far, so that an entry cannot outlive its
+    lock and wait for a later lock at the same address. The client is
+    only dropped here: redis-py closes the sockets of a connection that
+    is garbage collected.
+
+    Args:
+        key: The identity the entry was stored under.
+        reference: The dead weak reference of that entry.
+    """
+    entry: (
+        tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
+    ) = _response_clients.get(key)
+    if entry is not None and entry[0] is reference:
+        _response_clients.pop(key, None)
 
 
 def _keep_first_error(
@@ -776,11 +907,16 @@ class RedisLock(utils.LockBase['RedisLock']):
     A note on copying: ``copy.copy`` and ``copy.deepcopy`` of an idle
     lock return an independent idle lock with the same configuration
     and its own `holder_id`, and raise ``TypeError`` for a lock that is
-    active (see `__copy__`). Pickling the base class fails with pickle's
-    own error (``TypeError``, or ``pickle.PicklingError`` from protocols
-    0 and 1 on Python 3.10), because its state holds thread locks. A
-    subclass with its own ``__getstate__`` and ``__setstate__`` decides
-    what travels.
+    active (see `__copy__` and `__deepcopy__`). A deep copy copies the
+    configuration with it, so the twin shares no mutable value with the
+    original, only a connection the caller supplied. Pickling the base
+    class fails with pickle's own error (``TypeError``, or
+    ``pickle.PicklingError`` from protocols 0 and 1 on Python 3.10),
+    because its state holds thread locks. A subclass with its own
+    ``__getstate__`` and ``__setstate__`` decides what travels, for a
+    pickle and for a copy. A subclass with its own ``__reduce_ex__`` or
+    ``__reduce__`` is copied through that hook and nothing else, also
+    while it is held, because both copy methods step aside for it.
 
     Set `health_check_interval` when creating the Redis connection to help
     detect failures on idle connections. Health checks and socket timeouts
@@ -1018,14 +1154,13 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
-    # The four attributes below did not exist in 4.4.2. Each has a class
+    # The three attributes below did not exist in 4.4.2. Each has a class
     # level default, so an instance that never ran this constructor (a
     # subclass restoring a saved instance dictionary in `__setstate__`,
     # as it could in 4.4.2) reads the idle value instead of raising
-    # `AttributeError` on the worker thread or in `release`.
-    #: The private client that probe and self-check replies are read
-    #: on, or `None` until `_get_response_client` derives it.
-    _response_client: redis.client.Redis | None = None
+    # `AttributeError` on the worker thread or in `release`. The private
+    # response client is newer than 4.4.2 as well and is kept out of the
+    # instance dictionary altogether, see `_response_client`.
     #: The nonce the liveness check in flight is waiting for, or `None`.
     #: See `_await_own_echo`.
     _expected_ping_nonce: str | None = None
@@ -1188,67 +1323,161 @@ class RedisLock(utils.LockBase['RedisLock']):
             return state, slots
         return state
 
-    def __copy__(self) -> RedisLock:
-        """Return a fresh idle lock with the same configuration.
+    def _refuse_copy_while_active(self) -> None:
+        """Raise for a copy of a lock that is acquiring, held or lost.
 
-        Mirrors the transfer guard of `~portalocker.utils.BoundedSemaphore`:
-        a held lock refuses to be copied, because the default shallow copy
-        made a twin that shared the subscription, the worker thread and
-        the holder identity, and the twin's `release` or garbage
-        collection then tore the original's subscription down without
-        the original ever learning it had lost the lock. An idle lock
-        copies into an independent lock with its own `holder_id`, its
-        own Python locks and no subscription, sharing a caller-supplied
-        connection and nothing else.
-
-        Returns:
-            A new, idle lock.
+        Mirrors the transfer guard of `~portalocker.utils.BoundedSemaphore`.
+        The default copy of an active lock made a twin that shared the
+        subscription, the worker thread and the holder identity, and the
+        twin's `release` or garbage collection then tore the original's
+        subscription down without the original ever learning it had lost
+        the lock.
 
         Raises:
-            TypeError: This lock is active (acquiring, held or lost).
+            TypeError: This lock is active.
         """
         if self.pubsub is not None or self.thread is not None:
             raise TypeError(
                 'cannot copy a RedisLock while it is active; release it '
                 'first or construct a new one'
             )
+
+    def _detach_twin(self, twin: RedisLock) -> None:
+        """Turn a restored twin into an idle holder of its own.
+
+        Every per-holder value the restored state carried over is
+        replaced: the `holder_id`, the two Python locks, and whatever
+        described a subscription. Only names the twin already has are
+        touched. A subclass whose state hooks leave an attribute out
+        gets a twin without it, as it did before `__copy__` existed,
+        instead of one this method completed behind its back.
+
+        A connection the original created is the original's to close,
+        so the twin drops it. A connection the caller supplied stays
+        shared, and so does one the subclass's own ``__setstate__``
+        gave the twin.
+
+        Args:
+            twin: The lock `_restore_copy_state` just filled.
+        """
+        restored: dict[str, typing.Any] = vars(twin)
+        fresh: dict[str, typing.Any] = {
+            'holder_id': uuid.uuid4().hex,
+            'writer_elected': False,
+            'mode': (
+                RedisLockMode.SHARED
+                if self.flags == constants.LockFlags.SHARED
+                else RedisLockMode.PENDING
+            ),
+            'thread': None,
+            'pubsub': None,
+            '_subscription_client': None,
+            '_subscription_pid': None,
+            '_lock_state': _LockState.IDLE,
+            '_lost_error': None,
+            '_next_self_check': 0.0,
+            '_fence_token': None,
+            '_expected_ping_nonce': None,
+            '_seen_ping_nonce': None,
+            '_foreign_subscribers_warned': False,
+            '_state_lock': threading.RLock(),
+            '_mode_lock': threading.Lock(),
+        }
+        for name, value in fresh.items():
+            if name in restored:
+                restored[name] = value
+        if (
+            self.close_connection
+            and 'connection' in restored
+            and restored['connection'] is self.connection
+        ):
+            restored['connection'] = None
+        # The fork hook reads both Python locks of every registered
+        # lock, so a twin without them stays unregistered, as a lock
+        # restored without the constructor was in 4.4.2.
+        if '_state_lock' in restored and '_mode_lock' in restored:
+            utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+
+    @_default_reduce_path_only
+    def __copy__(self) -> RedisLock:
+        """Return a fresh idle lock with the same configuration.
+
+        An idle lock copies into an independent lock with its own
+        `holder_id`, its own Python locks and no subscription, sharing a
+        caller-supplied connection and nothing else that belongs to one
+        holder. The state travels the way ``copy.copy`` moved it before
+        this method existed: through the subclass's own ``__getstate__``
+        and ``__setstate__`` when it has them, slot values included.
+
+        A subclass that defines ``__reduce_ex__`` or ``__reduce__`` does
+        not get this method at all. ``copy.copy`` goes through that hook
+        instead, for an idle and for a held lock, as it did in 4.4.2
+        (see `_DefaultReducePathHook`).
+
+        Returns:
+            A new, idle lock.
+
+        Raises:
+            TypeError: This lock is active (acquiring, held or lost),
+                see `_refuse_copy_while_active`.
+        """
+        self._refuse_copy_while_active()
         twin: RedisLock = type(self).__new__(type(self))
-        # The same restore step `copy.copy` ran before this method
-        # existed: copyreg's state shape, handed to the subclass's own
-        # `__setstate__` when it has one, so slot values and state hooks
-        # of a subclass survive the copy.
         _restore_copy_state(twin, self._copy_state())
-        twin.holder_id = uuid.uuid4().hex
-        twin.writer_elected = False
-        twin.mode = (
-            RedisLockMode.SHARED
-            if self.flags == constants.LockFlags.SHARED
-            else RedisLockMode.PENDING
-        )
-        twin.thread = None
-        twin.pubsub = None
-        twin._subscription_client = None
-        twin._subscription_pid = None
-        twin._response_client = None
-        twin._lock_state = _LockState.IDLE
-        twin._lost_error = None
-        twin._next_self_check = 0.0
-        twin._fence_token = None
-        twin._expected_ping_nonce = None
-        twin._seen_ping_nonce = None
-        twin._foreign_subscribers_warned = False
-        twin._state_lock = threading.RLock()
-        twin._mode_lock = threading.Lock()
-        # A connection the original created is the original's to close.
-        if self.close_connection:
-            twin.connection = None
-        utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+        self._detach_twin(twin)
         return twin
 
+    @_default_reduce_path_only
     def __deepcopy__(self, memo: dict[int, typing.Any]) -> RedisLock:
-        """Copy like `__copy__`; connections are never deep-copied."""
-        del memo
-        return self.__copy__()
+        """Return a fresh idle lock with a deep copy of the configuration.
+
+        The state is collected like `__copy__` collects it and then
+        deep-copied with ``memo`` before it is restored, which is what
+        ``copy.deepcopy`` did for a subclass with its own state hooks
+        before this method existed. The twin therefore shares no mutable
+        value with the original, and an object the surrounding deep copy
+        already copied stays one object in the clone.
+
+        Three values cannot be deep-copied and are handed over as they
+        are: the connection and the two Python locks. `_detach_twin`
+        then gives the twin locks of its own and drops a connection the
+        original created, so only a caller-supplied connection ends up
+        shared. A subclass's own ``__copy__`` is never called.
+
+        Like `__copy__`, this method steps aside for a subclass with its
+        own ``__reduce_ex__`` or ``__reduce__``.
+
+        Args:
+            memo: The memo dictionary of the running deep copy.
+
+        Returns:
+            A new, idle lock.
+
+        Raises:
+            TypeError: This lock is active (acquiring, held or lost),
+                see `_refuse_copy_while_active`.
+        """
+        self._refuse_copy_while_active()
+        twin: RedisLock = type(self).__new__(type(self))
+        memo[id(self)] = twin
+        # Handed over by reference for the length of the state copy. An
+        # entry the surrounding deep copy made already wins, and the
+        # entries added here are removed again, so nothing outside this
+        # lock's state sees them.
+        seeded: list[int] = []
+        for name in ('connection', '_state_lock', '_mode_lock'):
+            value: typing.Any = vars(self).get(name)
+            if value is not None and id(value) not in memo:
+                memo[id(value)] = value
+                seeded.append(id(value))
+        try:
+            state: typing.Any = copy.deepcopy(self._copy_state(), memo)
+        finally:
+            for key in seeded:
+                del memo[key]
+        _restore_copy_state(twin, state)
+        self._detach_twin(twin)
+        return twin
 
     def _after_fork_in_child(self) -> None:
         """Become a distinct holder in a freshly forked child.
@@ -1730,6 +1959,40 @@ class RedisLock(utils.LockBase['RedisLock']):
                 'subscription_connection_factory to build one yourself',
             ) from error
         return redis.client.Redis(connection_pool=subscription_pool)
+
+    @property
+    def _response_client(self) -> redis.client.Redis | None:
+        """The private client probe and self-check replies are read on.
+
+        `None` until `_get_response_client` derives it, and again after
+        `release` closed it. The client is kept in `_response_clients`
+        under this lock's identity and never in the instance dictionary,
+        so a saved or copied state does not carry it. An entry counts
+        only while its weak reference still names this very lock.
+        """
+        entry: (
+            tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
+        ) = _response_clients.get(id(self))
+        if entry is None or entry[0]() is not self:
+            return None
+        return entry[1]
+
+    @_response_client.setter
+    def _response_client(
+        self,
+        response_client: redis.client.Redis | None,
+    ) -> None:
+        key: int = id(self)
+        if response_client is None:
+            _response_clients.pop(key, None)
+            return
+        _response_clients[key] = (
+            weakref.ref(
+                self,
+                functools.partial(_forget_response_client, key),
+            ),
+            response_client,
+        )
 
     def _get_response_client(
         self,

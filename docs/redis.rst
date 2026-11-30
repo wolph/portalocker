@@ -336,16 +336,23 @@ Connection settings and older holders need care:
   raise ``TypeError`` while a lock is active, because a shallow twin
   shared the subscription and its ``release`` or garbage collection
   revoked the original's lock without a loss signal. An idle lock
-  copies, through ``copy.copy`` and ``copy.deepcopy`` alike, into an
-  independent idle lock with its own ``holder_id`` and its own thread
-  locks, where 4.4.2 handed the copy the original's ``holder_id``. The
-  copy shares a connection you supplied and never one the lock created.
+  copies into an independent idle lock with its own ``holder_id`` and
+  its own thread locks, where 4.4.2 handed the copy the original's
+  ``holder_id``. The copy shares a connection you supplied and never
+  one the lock created. ``copy.deepcopy`` copies the configuration as
+  well, so the twin has its own ``redis_kwargs``, where ``copy.copy``
+  shares them with the original.
   Pickling a ``RedisLock`` fails in every state, because its state
   holds thread locks. The error is pickle's own: ``TypeError``, or
   ``pickle.PicklingError`` from protocols 0 and 1 on Python 3.10.
-  A subclass that defines its own
-  ``__getstate__`` and ``__setstate__``, or its own ``__reduce__``,
-  decides for itself what travels and pickles as it did in 4.4.2.
+  A subclass that defines its own ``__getstate__`` and ``__setstate__``
+  decides for itself what travels. It pickles as it did in 4.4.2, in
+  every lock state, and a copy goes through the same two methods, with
+  ``copy.deepcopy`` deep-copying the state in between. The refusal
+  while active and the new ``holder_id`` apply to such a subclass too.
+  A subclass that defines its own ``__reduce__`` or ``__reduce_ex__``
+  is pickled and copied through that method and nothing else, held or
+  idle, as in 4.4.2: what the method builds is the copy.
 
 After revocation, a new holder can acquire while the old holder still
 runs. Observing the loss and stopping application work are separate steps,
