@@ -458,8 +458,18 @@ def open_atomic(
     given it: the temporary file is created with mode ``0o666``, so the
     kernel applies the process umask at creation time and the
     process-wide umask itself is never touched. A body that closes the
-    handle itself is fine: the file is synchronized through a fresh
-    descriptor instead.
+    handle itself is fine: the file is synchronized through a second
+    descriptor that stays open until publication.
+
+    The body has to write through the handle, or to the temporary file
+    in place through its name. What gets published is the file the
+    handle was opened on, not whatever sits at ``fh.name`` once the body
+    is done. A body that replaces the temporary name itself, with
+    ``os.replace(source, fh.name)``, ``shutil.move`` or a tool that
+    saves through a rename of its own, is refused at publication with
+    ``OSError(ESTALE)``. Nothing is published in that case, and the
+    replacement stays at the temporary name, which the error names. Up
+    to 4.4.2 such a replacement was published as the destination.
 
     Relative destinations are anchored when entering the context, so a
     working-directory change in the body does not redirect publication
