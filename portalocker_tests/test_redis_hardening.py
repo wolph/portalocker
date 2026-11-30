@@ -113,19 +113,37 @@ def test_channel_handler_is_total(data: str) -> None:
     assert published == []
 
 
+def _seen_nonce(lock: redis.RedisLock) -> str | None:
+    """Read the recorded ping nonce opaquely.
+
+    mypy narrows ``lock._seen_ping_nonce`` on ``assert`` and keeps the
+    narrowing across method calls, so a test that asserts ``None`` first
+    and a value later would be flagged as unreachable. Reading through
+    a function keeps the narrowing out of the caller's scope.
+    """
+    with lock._state_lock:
+        return lock._seen_ping_nonce
+
+
 def test_channel_handler_echoes_only_a_string_nonce() -> None:
-    """A ping is answered either way; only a string nonce is echoed."""
+    """A ping is answered either way; only a string nonce is echoed.
+
+    The frames go through `_on_channel_message`, the callback the
+    subscription registers: it records the nonce a check is waiting for
+    and then hands the frame to the public `channel_handler`.
+    """
     lock, published = _recording_lock()
     with lock._state_lock:
         lock._expected_ping_nonce = 'abc'
 
-    lock.channel_handler(
+    lock._on_channel_message(
         {
             'type': 'message',
             'data': json.dumps({'response_channel': 'r', 'nonce': 7}),
         }
     )
-    lock.channel_handler(
+    assert _seen_nonce(lock) is None
+    lock._on_channel_message(
         {
             'type': 'message',
             'data': json.dumps({'response_channel': 'r', 'nonce': 'abc'}),
@@ -135,16 +153,48 @@ def test_channel_handler_echoes_only_a_string_nonce() -> None:
     assert [channel for channel, _ in published] == ['r', 'r']
     assert 'nonce' not in json.loads(published[0][1])
     assert json.loads(published[1][1])['nonce'] == 'abc'
-    assert lock._seen_ping_nonce == 'abc'
+    assert _seen_nonce(lock) == 'abc'
 
     # A nonce nobody is waiting for is echoed but never recorded.
-    lock.channel_handler(
+    lock._on_channel_message(
         {
             'type': 'message',
             'data': json.dumps({'response_channel': 'r', 'nonce': 'other'}),
         }
     )
-    assert lock._seen_ping_nonce == 'abc'
+    assert _seen_nonce(lock) == 'abc'
+    assert json.loads(published[2][1])['nonce'] == 'other'
+
+
+def test_ping_nonce_is_recorded_by_the_subscription_callback() -> None:
+    """The evidence is gathered where the frame arrives, not in the hook.
+
+    The public `channel_handler` only answers. Calling it directly, as a
+    subclass's replacement is free not to, records nothing, and without
+    a check in flight the callback does not look at the frame at all.
+    """
+    lock, published = _recording_lock()
+    ping: dict[str, str] = {
+        'type': 'message',
+        'data': json.dumps({'response_channel': 'r', 'nonce': 'abc'}),
+    }
+
+    # No check in flight: answered, nothing recorded.
+    lock._on_channel_message(ping)
+    assert _seen_nonce(lock) is None
+
+    with lock._state_lock:
+        lock._expected_ping_nonce = 'abc'
+    # The public hook alone answers and records nothing.
+    lock.channel_handler(ping)
+    assert _seen_nonce(lock) is None
+    # A frame that is no record is dropped by both halves.
+    lock._on_channel_message({'type': 'message', 'data': '[' * 100_000})
+    assert _seen_nonce(lock) is None
+
+    lock._on_channel_message(ping)
+    assert _seen_nonce(lock) == 'abc'
+    assert [channel for channel, _ in published] == ['r', 'r', 'r']
 
 
 @pytest.mark.parametrize(
@@ -1363,3 +1413,112 @@ def test_decode_frame_honours_the_callers_bound() -> None:
 
     assert redis._decode_frame(payload) is None
     assert redis._decode_frame(payload, 6000) == {'pad': 'x' * 5000}
+
+
+class _ReleasedReplyRedisLock(redis.RedisLock):
+    """Replaces the public ping hook and answers in the 4.4.2 reply shape.
+
+    No ``super()`` call and no ``nonce`` in the reply: what a subclass
+    written against 4.4.2 does when it publishes its own record.
+    """
+
+    def channel_handler(self, message: dict[str, str]) -> None:
+        ping: dict[str, typing.Any] = json.loads(message['data'])
+        self.get_connection().publish(
+            ping['response_channel'],
+            json.dumps(
+                {
+                    'holder_id': self.holder_id,
+                    'mode': self.mode.value,
+                    'protocol': redis.REDIS_LOCK_PROTOCOL_VERSION,
+                    'elected': self.writer_elected,
+                }
+            ),
+        )
+
+
+def test_handler_override_without_super_passes_self_checks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replaced `channel_handler` keeps a self-checked lock, as on 4.4.2."""
+    decoding, _raw = _fake_server_pair()
+    channel: str = str(random.random())
+    holder: _ReleasedReplyRedisLock = _ReleasedReplyRedisLock(
+        channel,
+        connection=decoding,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        self_check_interval=0.1,
+        interrupt_on_lost=False,
+    )
+    outcomes: list[str] = _shared._record_self_check_outcomes(
+        monkeypatch,
+        holder,
+    )
+    contender: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=decoding,
+        unavailable_timeout=0.5,
+    )
+    holder.acquire()
+    try:
+        assert _wait_for(lambda: len(outcomes) >= 3 or holder.lost)
+        assert outcomes[:3] == ['passed', 'passed', 'passed']
+        assert not holder.lost
+        holder.ensure_held()
+        with pytest.raises(exceptions.AlreadyLocked):
+            contender.acquire(timeout=0.3, fail_when_locked=True)
+    finally:
+        contender.release()
+        holder.release()
+
+
+def test_handler_override_without_super_wins_a_fenced_acquire() -> None:
+    """A replaced `channel_handler` confirms its fenced grant, as on 4.4.2."""
+    decoding, _raw = _fake_server_pair()
+    lock: _ReleasedReplyRedisLock = _ReleasedReplyRedisLock(
+        str(random.random()),
+        connection=decoding,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.3,
+        check_interval=0.01,
+        fencing=True,
+        interrupt_on_lost=False,
+    )
+
+    lock.acquire(timeout=1)
+    try:
+        assert lock.fence_token == 1
+        lock.ensure_held()
+    finally:
+        lock.release()
+
+
+def test_long_channel_passes_self_checks_and_a_fenced_acquire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The nonce of a ping longer than the fixed allowance is still seen."""
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(
+        'é' * 2000,
+        connection=decoding,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        check_interval=0.01,
+        self_check_interval=0.1,
+        fencing=True,
+        interrupt_on_lost=False,
+    )
+    outcomes: list[str] = _shared._record_self_check_outcomes(
+        monkeypatch,
+        lock,
+    )
+
+    lock.acquire(timeout=1)
+    try:
+        assert lock.fence_token == 1
+        assert _wait_for(lambda: len(outcomes) >= 3 or lock.lost)
+        assert outcomes[:3] == ['passed', 'passed', 'passed']
+        assert not lock.lost
+    finally:
+        lock.release()

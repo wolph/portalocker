@@ -1102,10 +1102,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         self._lost_error = None
         self._next_self_check = 0.0
         self._fence_token = None
-        # The nonce of the last ping `channel_handler` read through the
-        # held subscription, and the nonce the liveness check in flight
-        # is waiting for. Both guarded by `_state_lock`; see
-        # `_await_own_echo`.
+        # The nonce the liveness check in flight is waiting for, and the
+        # nonce `_on_channel_message` recorded when that check's ping
+        # arrived through the held subscription. Every write and every
+        # comparison runs under `_state_lock`. The one read outside it
+        # is the gate at the top of `_on_channel_message`, which
+        # explains why that is safe. See `_await_own_echo`.
         self._expected_ping_nonce: str | None = None
         self._seen_ping_nonce: str | None = None
         self._foreign_subscribers_warned: bool = False
@@ -1309,19 +1311,77 @@ class RedisLock(utils.LockBase['RedisLock']):
         """
         return _MAX_FRAME_CHARS + len(json.dumps(str(self.channel)))
 
+    def _on_channel_message(self, message: dict[str, str]) -> None:
+        """Note a liveness check's ping, then run `channel_handler`.
+
+        This is the callback `_start_subscription` registers, so it
+        runs for every message the held subscription delivers, on
+        whichever thread reads that subscription. It does one thing of
+        its own before it hands the frame to the public hook: while a
+        self-check or a fenced-grant confirm of this lock is waiting
+        for its ping (see `_await_own_echo`), it records that ping's
+        nonce in `_seen_ping_nonce`. That record is the local evidence
+        `_is_own_probe_reply` requires, and no other client can create
+        it, because only a frame that arrived through the held
+        subscription reaches this method.
+
+        The evidence is gathered here and not in `channel_handler`
+        because that method is a public hook. A subclass may replace
+        it without calling ``super()``, as it could in 4.4.2, to
+        publish its own reply, and its lock must still pass the
+        self-check and win a fenced acquire.
+
+        Without a check in flight the frame is not decoded here at
+        all, so a lock without ``self_check_interval`` and without
+        ``fencing`` pays one attribute read per message. That read
+        takes no lock on purpose: `_state_lock` stays off the path
+        every ping answer takes, and a stale `None` cannot lose a
+        nonce, because `_await_own_echo` stores the expected nonce
+        before it publishes the ping that carries it.
+
+        Args:
+            message: A redis-py pubsub message from the lock channel.
+        """
+        if self._expected_ping_nonce is not None:
+            data: dict[str, typing.Any] | None = _decode_frame(
+                message.get('data'),
+                self._max_frame_chars(),
+            )
+            nonce: typing.Any = None if data is None else data.get('nonce')
+            if isinstance(nonce, str):
+                with self._state_lock:
+                    # Only the nonce a check of this lock is waiting
+                    # for is recorded: any client can publish pings
+                    # with nonces of its own, and letting those
+                    # overwrite the record would erase the evidence a
+                    # passing check already earned.
+                    if nonce == self._expected_ping_nonce:
+                        self._seen_ping_nonce = nonce
+        self.channel_handler(message)
+
     def channel_handler(self, message: dict[str, str]) -> None:
         """Answer a liveness ping with this holder's record.
 
-        Registered as the subscription callback in `_start_subscription`,
-        so it runs on the `PubSubWorkerThread` for every message
-        published to `channel`. Anything that is not a JSON object with a
-        non-empty ``response_channel`` string is ignored, which keeps
-        unrelated traffic on the channel harmless.
+        Called by `_on_channel_message`, the callback
+        `_start_subscription` registers, so it runs on the
+        `PubSubWorkerThread` for every message published to `channel`.
+        Anything that is not a JSON object with a non-empty
+        ``response_channel`` string is ignored, which keeps unrelated
+        traffic on the channel harmless.
+
+        This is a public hook. A subclass may wrap it or replace it
+        outright, as long as its replacement still publishes a record
+        with this lock's `holder_id` on the response channel a ping
+        names. Nothing the lock relies on for its own liveness checks
+        happens in here.
 
         The reply is published on the private response channel the prober
         asked for and carries `holder_id`, the *current* `mode`,
         `REDIS_LOCK_PROTOCOL_VERSION` and an ``elected`` boolean
-        mirroring `writer_elected`. Answering with the live mode rather
+        mirroring `writer_elected`. A ping that carries a string
+        ``nonce`` gets it echoed in the reply, which is how the pings of
+        a self-check and of a fenced-grant confirm are told apart from
+        ordinary probe pings on the wire. Answering with the live mode rather
         than a stored one is what makes the protocol truthful: a writer
         that is still `RedisLockMode.PENDING` says so, and a probe
         therefore learns the state as it was at the moment it asked. The
@@ -1363,19 +1423,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         response_channel: typing.Any = data_dict.get('response_channel')
         if not isinstance(response_channel, str) or not response_channel:
             return
-        # A self-check ping carries a nonce. Recording it here, on the
-        # worker thread that reads the held subscription, is the local
-        # evidence `_is_own_probe_reply` requires: a reply published by
-        # anybody else cannot make this assignment happen.
+        # A self-check ping carries a nonce, echoed in the reply below.
+        # The local record of having seen it is `_on_channel_message`'s.
         nonce: typing.Any = data_dict.get('nonce')
-        if isinstance(nonce, str):
-            with self._state_lock:
-                # Only the nonce a check of this lock is waiting for is
-                # recorded: any client can publish pings with nonces of
-                # its own, and letting those overwrite the record would
-                # erase the evidence a passing check already earned.
-                if nonce == self._expected_ping_nonce:
-                    self._seen_ping_nonce = nonce
 
         connection: redis.client.Redis | None = self.connection
         if connection is None:
@@ -1758,8 +1808,9 @@ class RedisLock(utils.LockBase['RedisLock']):
            ``CLIENT LIST``, and a zero-reconnect retry policy so a
            revoked subscription dies loudly instead of resurrecting
            itself. The command connection is left completely alone.
-        2. The subscription is registered with `channel_handler` as its
-           callback, so pings are answered from now on.
+        2. The subscription is registered with `_on_channel_message` as
+           its callback, which hands every frame to `channel_handler`,
+           so pings are answered from now on.
         3. The server's subscribe confirmation is drained here, on the
            calling thread, before the worker thread exists (see
            `_wait_for_subscribe_confirmation`). Processing it proves the
@@ -1823,7 +1874,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         pubsub: redis.client.PubSub = self._get_pubsub(subscription_client)
         self.pubsub = pubsub
         try:
-            pubsub.subscribe(**{self.channel: self.channel_handler})
+            pubsub.subscribe(**{self.channel: self._on_channel_message})
             self._wait_for_subscribe_confirmation(pubsub)
             # A daemon thread so an unreleased lock can never block
             # interpreter exit; losing the connection releases the lock by
@@ -1876,7 +1927,8 @@ class RedisLock(utils.LockBase['RedisLock']):
         the server confirms it.
 
         A ping that arrives while draining is not lost: ``get_message``
-        dispatches it to `channel_handler` and returns `None`, so the
+        dispatches it to the registered callback, and through it to
+        `channel_handler`, and returns `None`, so the
         loop keeps waiting for the confirmation frame while the ping is
         answered as usual.
 
@@ -2173,13 +2225,15 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         The shared loop of the self-check and the fenced-grant confirm:
         subscribe a private response channel, confirm it, publish a
-        ping carrying a fresh nonce, and wait for the reply that only
-        this lock's own `channel_handler` can produce *after reading
-        that nonce through the held subscription*. The reply frame
-        itself proves nothing, since any client can publish one carrying
-        this lock's public `holder_id`; the proof is the nonce the
-        handler recorded locally when the ping reached it, which no
-        other client can set (see `_is_own_probe_reply`).
+        ping carrying a fresh nonce, and wait for a reply carrying this
+        lock's `holder_id` *after that nonce was read through the held
+        subscription*. The reply frame itself proves nothing, since any
+        client can publish one carrying this lock's public `holder_id`.
+        The proof is the nonce `_on_channel_message` recorded locally
+        when the ping reached the held subscription, which no other
+        client can set (see `_is_own_probe_reply`). The reply does not
+        have to repeat the nonce, so the reply of a subclass that
+        replaced `channel_handler` counts like the built-in one.
 
         Args:
             connection: The command connection to publish on and to
@@ -2327,15 +2381,17 @@ class RedisLock(utils.LockBase['RedisLock']):
         """Report whether ``frame`` is this holder's echo of ``nonce``.
 
         A self-check ping is an ordinary probe ping, so every holder
-        on the channel answers it, and only the echo of this lock's
-        own `channel_handler` proves the delivery path. The frame alone
-        cannot prove that: `holder_id` is public (it is in the
-        connection name and in every reply), so any client can publish
-        a record carrying it. What no other client can do is make this
-        lock's handler record the ping's nonce in `_seen_ping_nonce`,
-        which only happens when the ping arrived through the held
-        subscription. Both are required: a frame carrying this holder's
-        id, and the handler's local record of exactly this nonce.
+        on the channel answers it, and only this lock's own echo
+        proves the delivery path. The frame alone cannot prove that:
+        `holder_id` is public (it is in the connection name and in
+        every reply), so any client can publish a record carrying it.
+        What no other client can do is make `_on_channel_message`
+        record the ping's nonce in `_seen_ping_nonce`, which only
+        happens when the ping arrived through the held subscription.
+        Both are required: a frame carrying this holder's id, and the
+        local record of exactly this nonce. The frame is not searched
+        for the nonce, because the record a subclass publishes from its
+        own `channel_handler` has the 4.4.2 shape and carries none.
         Foreign replies parse to their own ids, and a frame that does
         not parse as a protocol record parses to a synthetic
         ``legacy-<n>`` id, which can never equal a uuid4 hex
