@@ -773,6 +773,15 @@ class RedisLock(utils.LockBase['RedisLock']):
     silently revoke the *parent's* lock without the parent ever being
     told. A child that needs the lock must construct its own instance.
 
+    A note on copying: ``copy.copy`` and ``copy.deepcopy`` of an idle
+    lock return an independent idle lock with the same configuration
+    and its own `holder_id`, and raise ``TypeError`` for a lock that is
+    active (see `__copy__`). Pickling the base class fails with pickle's
+    own error (``TypeError``, or ``pickle.PicklingError`` from protocols
+    0 and 1 on Python 3.10), because its state holds thread locks. A
+    subclass with its own ``__getstate__`` and ``__setstate__`` decides
+    what travels.
+
     Set `health_check_interval` when creating the Redis connection to help
     detect failures on idle connections. Health checks and socket timeouts
     do not provide a fixed detection bound for every network failure.
@@ -813,7 +822,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         connection: an optional redis connection if you already have one
             or if you need to specify the redis connection. A connection
             given here is never closed by the lock; one created by the
-            lock itself is closed on release.
+            lock itself is closed on release. Commands and pings go out
+            on it. The subscription that holds the lock and the replies
+            to probes and self-check pings are read on private clients
+            derived from its connection pool, not through its
+            ``pubsub()``.
         timeout: timeout when trying to acquire a lock
         check_interval: check interval while waiting
         fail_when_locked: Raise :exc:`~portalocker.exceptions.AlreadyLocked`
@@ -4378,6 +4391,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         When this lock currently holds the channel its own record is
         part of the answer, since its keep-alive worker answers the ping
         like any other holder's.
+
+        The answers are read on a private client the lock derives from
+        the connection's pool (see `_get_response_client`), not through
+        ``pubsub()`` of the connection itself as in 4.4.2, so a wrapper
+        or test double around that method does not see them. A
+        connection whose pool cannot be cloned is read directly.
 
         Args:
             timeout: Seconds to wait for the holders to answer,

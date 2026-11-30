@@ -126,7 +126,7 @@ def _seen_nonce(lock: redis.RedisLock) -> str | None:
 
 
 def test_channel_handler_echoes_only_a_string_nonce() -> None:
-    """A ping is answered either way; only a string nonce is echoed.
+    """A ping is answered either way, and only a string nonce is echoed.
 
     The frames go through `_on_channel_message`, the callback the
     subscription registers: it records the nonce a check is waiting for

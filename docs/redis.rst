@@ -58,6 +58,17 @@ protection holds once every writer on a channel runs 4.2 or later, with
 handover delayed by that one probe round when a newcomer's reply raced
 the incumbent's election.
 
+Releases after 4.4.2 add one more optional key, ``nonce``. The ping a
+holder publishes to check itself carries a random one, both for a
+self-check (see `Self-checking a held lock`_) and for the confirm that
+follows a fencing token (see `Fencing tokens`_), and the built-in reply
+to such a ping repeats it. An ordinary probe ping carries none. The
+record keeps protocol version 1 here too: a 4.4.2 holder ignores the key
+in a ping and sends a reply without it, and a reply without it is a
+valid reply. A ping contains the lock's channel name, so a frame is only
+read up to 4096 characters plus the length of that name as JSON escapes
+it, and anything longer is dropped as somebody else's traffic.
+
 A promotion is also verified after the fact. A reply is a snapshot, so
 a probe can miss a peer's promotion by milliseconds - most easily the
 uncontended fast path, which promotes on a bare subscriber count
@@ -173,6 +184,19 @@ connection level. See `Losing a lock`_ for why. Exotic setups whose
 pools the derivation cannot clone (Sentinel, cluster, custom pool
 classes) pass ``subscription_connection_factory`` to build that client
 themselves.
+
+The replies to a probe and to a self-check ping are read on a second
+private client, built once per lock from the command connection's pool
+and closed by ``release``. It decodes with
+``encoding_errors='replace'``, so a reply that is not UTF-8 is dropped
+instead of breaking the read. In 4.4.2 those replies were read through
+``connection.pubsub()`` of the connection you supplied, which the lock
+no longer calls for them: a wrapper that counts or replaces ``pubsub()``
+does not see the response subscriptions, and a bare ``MagicMock()``
+connection with a scripted ``pubsub()`` no longer answers
+`RedisLock.probe`, while ``MagicMock(spec=redis.Redis)`` still does.
+A connection whose pool cannot be cloned falls back to the 4.4.2
+behaviour and reads the replies on the command connection itself.
 
 The same lifecycle is observable end to end without a real server, by
 pointing the connection `RedisLock` would normally build at a `fakeredis`
@@ -312,9 +336,14 @@ Connection settings and older holders need care:
   raise ``TypeError`` while a lock is active, because a shallow twin
   shared the subscription and its ``release`` or garbage collection
   revoked the original's lock without a loss signal. An idle lock
-  copies into an independent idle lock with its own ``holder_id``.
-  Pickling a ``RedisLock`` raises ``TypeError`` in every state, because
-  its state holds thread locks. A subclass that defines its own
+  copies, through ``copy.copy`` and ``copy.deepcopy`` alike, into an
+  independent idle lock with its own ``holder_id`` and its own thread
+  locks, where 4.4.2 handed the copy the original's ``holder_id``. The
+  copy shares a connection you supplied and never one the lock created.
+  Pickling a ``RedisLock`` fails in every state, because its state
+  holds thread locks. The error is pickle's own: ``TypeError``, or
+  ``pickle.PicklingError`` from protocols 0 and 1 on Python 3.10.
+  A subclass that defines its own
   ``__getstate__`` and ``__setstate__``, or its own ``__reduce__``,
   decides for itself what travels and pickles as it did in 4.4.2.
 
@@ -350,6 +379,15 @@ like any other: it is classified as a connection loss, with
 :class:`~portalocker.redis.RedisLockSelfCheckError` as the
 ``__cause__`` of the :class:`~portalocker.exceptions.LockLostError`,
 and every loss channel from `Losing a lock`_ fires identically.
+
+The ping of a check carries a random ``nonce``. A reply with this
+holder's id only counts once the held subscription itself delivered the
+ping with that nonce, so a reply another client forges on the response
+channel cannot pass the check for a subscription that delivers nothing.
+The lock notes the nonce before it calls ``channel_handler``, and the
+reply does not have to repeat it, so a subclass that replaces
+``channel_handler`` and publishes its own record keeps passing the
+check.
 
 Staging the failure without a real network partition means breaking
 the delivery path while keeping the socket healthy, which is exactly
