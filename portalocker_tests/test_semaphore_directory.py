@@ -328,3 +328,159 @@ def test_twin_of_a_default_semaphore_takes_a_directory_of_its_own(
 
     assert stat.S_IMODE(os.lstat(shared).st_mode) == 0o775
     assert not _expected_default(temp_root).exists()
+
+
+class _ReduceSemaphore(portalocker.NamedBoundedSemaphore):
+    """Rebuilds through the constructor from ``__reduce__``."""
+
+    def __reduce__(self) -> tuple[typing.Any, ...]:
+        return (
+            type(self),
+            (self.maximum, self.name, self.filename_pattern, self.directory),
+        )
+
+
+class _CopySemaphore(portalocker.NamedBoundedSemaphore):
+    """Rebuilds through the constructor from ``__copy__``."""
+
+    def __copy__(self) -> _CopySemaphore:
+        return type(self)(
+            self.maximum, self.name, self.filename_pattern, self.directory
+        )
+
+
+class _StatePairSemaphore(portalocker.NamedBoundedSemaphore):
+    """Ships three fields and rebuilds through the constructor."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return {
+            'maximum': self.maximum,
+            'name': self.name,
+            'directory': self.directory,
+        }
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        portalocker.NamedBoundedSemaphore.__init__(
+            self,
+            state['maximum'],
+            state['name'],
+            directory=state['directory'],
+        )
+
+
+@posix_only
+@pytest.mark.parametrize(
+    ('cls', 'method'),
+    [
+        (_ReduceSemaphore, 'copy'),
+        (_ReduceSemaphore, 'deepcopy'),
+        (_ReduceSemaphore, 'pickle'),
+        (_CopySemaphore, 'copy'),
+        (_StatePairSemaphore, 'copy'),
+        (_StatePairSemaphore, 'deepcopy'),
+        (_StatePairSemaphore, 'pickle'),
+    ],
+)
+def test_twin_rebuilt_through_the_constructor_acquires_on_the_default(
+    temp_root: pathlib.Path,
+    cls: type[portalocker.NamedBoundedSemaphore],
+    method: str,
+) -> None:
+    """A twin that got the default as its ``directory`` argument acquires.
+
+    Such a subclass hands ``self.directory`` back to the constructor. On
+    4.4.2 that was the temporary directory, which exists. The private
+    default exists only once somebody acquired, so whoever names it gets
+    it created like the default itself.
+    """
+    expected: pathlib.Path = _expected_default(temp_root)
+    twin: portalocker.BoundedSemaphore = _transfer(cls(1, 'spam'), method)
+
+    assert twin.directory == str(expected)
+    assert not expected.exists()
+    with twin:
+        assert stat.S_IMODE(os.lstat(expected).st_mode) == 0o700
+        assert (expected / 'spam.00.lock').is_file()
+
+
+def _named_default(root: pathlib.Path) -> portalocker.BoundedSemaphore:
+    """Return a semaphore that was handed the default path explicitly."""
+    return portalocker.NamedBoundedSemaphore(
+        1, name='spam', directory=str(_expected_default(root)), timeout=0
+    )
+
+
+@posix_only
+@pytest.mark.parametrize(
+    'existing_mode', [None, 0o755], ids=['missing', 'open-to-others']
+)
+def test_default_path_passed_explicitly_is_private(
+    temp_root: pathlib.Path, existing_mode: int | None
+) -> None:
+    """The library's own directory is private whoever names it."""
+    expected: pathlib.Path = _expected_default(temp_root)
+    if existing_mode is not None:
+        expected.mkdir()
+        os.chmod(expected, existing_mode)
+
+    with _named_default(temp_root):
+        entry: os.stat_result = os.lstat(expected)
+        assert stat.S_ISDIR(entry.st_mode)
+        assert stat.S_IMODE(entry.st_mode) == 0o700
+        assert (expected / 'spam.00.lock').is_file()
+
+
+@posix_only
+def test_default_path_passed_explicitly_refuses_a_planted_symlink(
+    temp_root: pathlib.Path,
+) -> None:
+    """A symlink at the default path is refused for an explicit path too."""
+    elsewhere: pathlib.Path = temp_root / 'elsewhere'
+    elsewhere.mkdir()
+    _expected_default(temp_root).symlink_to(elsewhere)
+    semaphore: portalocker.BoundedSemaphore = _named_default(temp_root)
+
+    with pytest.raises(OSError) as info:
+        semaphore.acquire()
+
+    assert info.value.errno == errno.ENOTDIR
+    assert not list(elsewhere.iterdir())
+    assert semaphore.lock is None
+
+
+@posix_only
+def test_default_path_passed_explicitly_refuses_a_foreign_owner(
+    temp_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A default directory that another user owns is refused as well."""
+    real_uid: int = os.getuid()
+    monkeypatch.setattr(os, 'getuid', lambda: real_uid + 1)
+    # The directory carries the patched uid in its name and the real
+    # one as its owner.
+    _expected_default(temp_root).mkdir(mode=0o700)
+    semaphore: portalocker.BoundedSemaphore = _named_default(temp_root)
+
+    with pytest.raises(PermissionError):
+        semaphore.acquire()
+
+    assert semaphore.lock is None
+
+
+@posix_only
+def test_default_of_the_constructor_survives_a_changed_temp_dir(
+    temp_root: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The default a semaphore computed stays private when tempdir moves."""
+    expected: pathlib.Path = _expected_default(temp_root)
+    semaphore: portalocker.NamedBoundedSemaphore = (
+        portalocker.NamedBoundedSemaphore(1, name='spam', timeout=0)
+    )
+    elsewhere: pathlib.Path = temp_root / 'elsewhere'
+    elsewhere.mkdir()
+    monkeypatch.setattr(tempfile, 'gettempdir', lambda: str(elsewhere))
+
+    with semaphore:
+        assert stat.S_IMODE(os.lstat(expected).st_mode) == 0o700
+        assert (expected / 'spam.00.lock').is_file()
+
+    assert not list(elsewhere.iterdir())

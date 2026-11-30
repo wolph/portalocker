@@ -3463,7 +3463,9 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 a missing directory raises `FileNotFoundError`. A
                 directory assigned to the attribute after construction
                 counts as explicit: it is used as it is, never created
-                and never chmodded.
+                and never chmodded. The one exception is the path of
+                the private default itself, which gets the treatment of
+                the default whoever names it.
             timeout: See `LockBase`.
             check_interval: See `LockBase`.
             fail_when_locked: See `LockBase`. Defaults to `True` here.
@@ -3757,14 +3759,22 @@ class BoundedSemaphore(LockBase['Lock | None']):
         """
         if self.lock is not None:
             raise exceptions.LockException('Already locked')
-        # Only the default this instance picked itself is created and
-        # kept private. A directory assigned after construction, by a
-        # subclass or through the attribute, belongs to the caller and is
-        # used as it is. A subclass that skipped the base constructor has
-        # no default at all.
+        # Only the private default is created and kept private: the one
+        # this instance picked itself, or the one the library would pick
+        # right now. The second covers a twin that a subclass rebuilt
+        # with `directory=self.directory`, which got the default as an
+        # argument and would find it missing. `portalocker-<uid>` is the
+        # library's own name, so whoever names it gets the same private
+        # directory. Any other directory, assigned after construction
+        # included, belongs to the caller and is used as it is. A
+        # subclass that skipped the base constructor has no default of
+        # its own. Outside POSIX the default is the temporary directory
+        # itself and `_ensure_private_directory` does nothing.
         default: str | None = getattr(self, '_default_directory', None)
-        if default is not None and self.directory == default:
-            _ensure_private_directory(default)
+        if (
+            default is not None and self.directory == default
+        ) or self.directory == _default_semaphore_directory():
+            _ensure_private_directory(self.directory)
         filename: Filename
         for filename in filenames:
             logger.debug('trying lock for %r', filename)
