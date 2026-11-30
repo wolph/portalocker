@@ -10,32 +10,63 @@ Unreleased:
    release no longer share default-directory slots: pass both the same
    explicit ``directory`` during a mixed upgrade. Windows keeps the
    per-user temporary directory. Found by a security audit.
- * ``Lock`` and the classes built on it refuse a symlink, hard link,
-   FIFO or device at the lock path on POSIX (``OSError`` from
-   ``acquire``) instead of opening through it, so a planted link can no
-   longer make a lock truncate or lock another file. A caller-supplied
-   ``opener`` replaces that guard.
+ * What code that relied on the old default directory can notice: the
+   directory does not exist until the first acquire, so code that opens
+   the paths from ``get_filenames()`` itself gets ``FileNotFoundError``
+   before that. An existing ``portalocker-<uid>`` directory of the same
+   user is tightened to mode ``0700`` and keeps its files. The default
+   follows ``tempfile.gettempdir()`` when the semaphore is constructed
+   instead of when ``portalocker`` is imported, and ``directory=None``
+   selects it, where 4.4.2 raised ``TypeError`` at acquire. Any other
+   ``directory``, passed to the constructor or assigned afterwards, is
+   used as it is, as on 4.4.2. Only a semaphore that is handed
+   ``<tmp>/portalocker-<uid>`` itself gets the treatment of the default.
  * ``PidFileLock`` writes its PID through a random, exclusively created
    ``.portalocker.<hex>.tmp`` file instead of the predictable
-   ``<filename>.<pid>.tmp``, and ``read_pid`` reads only a regular file,
-   at most 64 bytes, instead of blocking on a FIFO.
+   ``<filename>.<pid>.tmp``. ``read_pid`` reads at most 64 bytes and
+   only from a regular file, so a FIFO or device at the pid path reads
+   as ``None`` instead of blocking, and so does a pid file longer than
+   64 bytes. A symlink at the pid path is still followed.
  * ``open_atomic`` publishes the inode it wrote, refuses with
    ``OSError(ESTALE)`` when its temporary name was swapped underneath
-   it, and never leaves a swapped destination in place.
+   it, and never leaves a swapped destination in place. The body has to
+   write through the handle or to the temporary file in place: a body
+   that replaces ``fh.name`` itself (``os.replace``, ``shutil.move``, a
+   tool that saves by rename) is refused with the same error, where
+   4.4.2 published the replacement.
+ * ``open_atomic`` refuses a destination that is a dangling symlink on
+   entry, before the body runs, instead of running the body and leaving
+   one temporary file behind per attempt. The ``FileExistsError`` names
+   the destination in ``filename``.
  * An ``acquire`` interrupted between taking the operating system lock
    and recording the handle rolls the lock back instead of stranding it.
  * The version fallback that reads ``pyproject.toml`` from a source
    checkout is bounded to 64 KiB, never blocks on a FIFO and accepts
    only a ``[project]`` table named ``portalocker``. ``python -m
    portalocker combine`` bakes the version into the combined file.
- * ``RedisLock`` ignores hostile pubsub frames (non-UTF-8, oversized,
-   deeply nested) instead of losing every holder to one, treats forged
-   or conflicting probe replies as inconclusive, confirms a fenced grant
-   through its own subscription, warns once per acquire about a silent
-   foreign subscriber, refuses to copy while held and gives a forked
-   child its own ``holder_id``. Probe and self-check replies are read on
-   a client that decodes with replacement, so one hostile byte on a
-   response channel no longer reaps a healthy holder.
+ * ``RedisLock`` ignores hostile pubsub frames (non-UTF-8, deeply
+   nested, or longer than 4096 characters plus the lock's own
+   JSON-escaped channel name) instead of losing every holder to one,
+   treats forged or conflicting probe replies as inconclusive, confirms
+   a fenced grant through its own subscription, warns once per acquire
+   about a silent foreign subscriber, refuses to copy while held and
+   gives a forked child its own ``holder_id``. Probe and self-check
+   replies are read on a client that decodes with replacement, so one
+   hostile byte on a response channel no longer reaps a healthy holder.
+ * What code built on ``RedisLock`` can notice: ``copy.copy`` and
+   ``copy.deepcopy`` of an idle lock return an independent lock with its
+   own ``holder_id``, where 4.4.2 gave a shallow copy the original's
+   ``holder_id`` and raised ``TypeError`` from ``deepcopy``. The pings
+   of a self-check and of a fenced-grant confirm carry a ``nonce`` that
+   the reply repeats, and the protocol version stays 1. The callback in
+   ``lock.pubsub.channels[channel]`` is a private method that calls
+   ``channel_handler``, so a subclass that replaces ``channel_handler``
+   keeps working. Replies are read on a private client derived from the
+   connection pool, so a bare ``MagicMock()`` connection with a scripted
+   ``pubsub()`` no longer answers ``probe``, while
+   ``MagicMock(spec=redis.Redis)`` still does. A contended ``acquire``
+   takes a few milliseconds longer, because a drain pass reads on after
+   the expected replies arrived.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
@@ -43,7 +74,8 @@ Unreleased:
    processes. Pickle and copy operations recreate the local thread lock
    while preserving the shared slot configuration. Transferring an
    acquired semaphore raises ``TypeError`` instead of copying ownership
-   of its open filehandle.
+   of its open filehandle. A subclass with its own ``__setstate__``
+   gets a twin that makes its thread lock on first use.
  * Private slot attributes declared by semaphore subclasses, including
    inherited private slots, survive pickle and copy operations.
 
