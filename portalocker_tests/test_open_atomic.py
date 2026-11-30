@@ -683,25 +683,39 @@ def test_open_atomic_syncs_closed_handle_without_reopening_by_name(
 
 
 @pytest.mark.skipif(os.name != 'posix', reason='entry swapping is POSIX only')
+@pytest.mark.parametrize('vanishes_by', ['unlink', 'rename'])
 def test_open_atomic_refuses_a_vanished_temporary_entry(
     tmp_path: pathlib.Path,
+    vanishes_by: str,
 ) -> None:
     """A temporary name that disappeared is reported as missing.
 
-    The error type is the one 4.4.2 raised from the link call, so an
-    ``except FileNotFoundError`` around ``open_atomic`` keeps working.
+    The error is the one 4.4.2 raised from the link call: an
+    ``except FileNotFoundError`` around ``open_atomic`` keeps working,
+    ``filename`` is the temporary path and ``filename2`` the
+    destination, which is where an error handler reads the destination
+    from.
     """
     destination: pathlib.Path = tmp_path / 'result.bin'
+    temp_names: list[pathlib.Path] = []
 
     with (
-        pytest.raises(OSError) as info,
+        pytest.raises(FileNotFoundError) as info,
         portalocker.open_atomic(destination) as file_handle,
     ):
         temporary = typing.cast(typing.BinaryIO, file_handle)
         temporary.write(b'caller payload')
-        pathlib.Path(temporary.name).unlink()
+        temp_names.append(pathlib.Path(temporary.name))
+        if vanishes_by == 'unlink':
+            temp_names[0].unlink()
+        else:
+            temp_names[0].rename(tmp_path / 'moved.bin')
 
-    assert isinstance(info.value, FileNotFoundError)
+    assert info.value.errno == errno.ENOENT
+    assert info.value.filename == str(temp_names[0])
+    assert info.value.filename2 == str(destination)
+    assert f'payload preserved at {temp_names[0]}' in str(info.value)
+    assert str(info.value).endswith(f'{str(destination)!r}')
     assert not destination.exists()
 
 
@@ -902,11 +916,36 @@ def test_require_written_inode_refuses_another_file(
     other_path: pathlib.Path = tmp_path / 'other.bin'
     written_path.write_bytes(b'written')
     other_path.write_bytes(b'other')
+    destination: pathlib.Path = tmp_path / 'destination.bin'
     written: os.stat_result = os.stat(written_path)
 
-    utils._require_written_inode(str(written_path), written)
+    utils._require_written_inode(str(written_path), written, destination)
     with pytest.raises(OSError) as info:
-        utils._require_written_inode(str(other_path), written)
+        utils._require_written_inode(str(other_path), written, destination)
 
     assert not isinstance(info.value, FileExistsError)
     assert info.value.errno == utils._STALE_ERRNO
+
+
+def test_require_written_inode_names_both_paths_for_a_missing_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A missing temporary name is reported the way the link call did.
+
+    The rename on Windows and the hard link on POSIX both raised
+    ``FileNotFoundError`` with the destination in ``filename2`` before
+    the identity check ran in front of them, so the check passes that
+    on. Pinned without a swap so it runs on Windows as well.
+    """
+    written_path: pathlib.Path = tmp_path / 'written.bin'
+    written_path.write_bytes(b'written')
+    written: os.stat_result = os.stat(written_path)
+    missing: pathlib.Path = tmp_path / 'missing.bin'
+    destination: pathlib.Path = tmp_path / 'destination.bin'
+
+    with pytest.raises(FileNotFoundError) as info:
+        utils._require_written_inode(str(missing), written, destination)
+
+    assert info.value.filename == str(missing)
+    assert info.value.filename2 == str(destination)
+    assert str(info.value).endswith(f'{str(destination)!r}')

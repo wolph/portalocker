@@ -284,22 +284,35 @@ def _is_written_inode(entry: os.stat_result, written: os.stat_result) -> bool:
     return stat.S_ISREG(entry.st_mode) and os.path.samestat(entry, written)
 
 
-def _require_written_inode(name: str, written: os.stat_result) -> None:
+def _require_written_inode(
+    name: str,
+    written: os.stat_result,
+    destination: pathlib.Path,
+) -> None:
     """Refuse to go on when ``name`` no longer names the written inode.
 
     Args:
         name: The temporary path about to be published by name.
         written: The identity of the inode `open_atomic` wrote.
+        destination: The path ``name`` is about to be published at.
 
     Raises:
-        FileNotFoundError: ``name`` is missing, the error the publication
-            primitive raised for that case before the identity check
-            existed.
+        FileNotFoundError: ``name`` is missing. The publication
+            primitive raised this error itself before the identity
+            check ran in front of it, with ``filename`` set to ``name``
+            and ``filename2`` to the destination, and it still carries
+            both.
         OSError: ``name`` is not a regular file or names a different
             inode. Raised with ``ESTALE``, never as `FileExistsError`,
             so it cannot be mistaken for the destination existing.
     """
-    entry: os.stat_result = os.lstat(name)
+    try:
+        entry: os.stat_result = os.lstat(name)
+    except FileNotFoundError as error:
+        # `os.link` and `os.rename` name both of their paths, and a
+        # caller reads the destination from ``filename2``.
+        error.filename2 = str(destination)
+        raise
     if not _is_written_inode(entry, written):
         raise OSError(
             _STALE_ERRNO,
@@ -324,7 +337,7 @@ def _link_written_inode(
     magic link on some Python versions, so every platform publishes by
     name.
     """
-    _require_written_inode(temp_name, written)
+    _require_written_inode(temp_name, written, path)
     os.link(temp_name, path)
     if not _is_written_inode(os.lstat(path), written):
         with contextlib.suppress(OSError):
@@ -372,7 +385,7 @@ def _publish_exclusive(
             or ``temp_name`` no longer named the written inode.
     """
     if os.name == 'nt':  # pragma: not-nt
-        _require_written_inode(temp_name, written)
+        _require_written_inode(temp_name, written, path)
         os.rename(temp_name, path)
         return
     try:  # pragma: not-posix
@@ -386,7 +399,7 @@ def _publish_exclusive(
         # link refuses it, rather than silently replaced. The identity
         # check first: a swapped source also fails the link with EPERM
         # under fs.protected_hardlinks, and must not be renamed.
-        _require_written_inode(temp_name, written)
+        _require_written_inode(temp_name, written, path)
         if os.path.lexists(path):
             raise FileExistsError(
                 errno.EEXIST,
