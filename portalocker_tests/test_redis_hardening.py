@@ -2653,3 +2653,69 @@ def test_release_on_another_thread_keeps_a_probe_in_flight_listening(
         assert outcome == [scene.holder.holder_id]
     else:
         assert isinstance(outcome, exceptions.AlreadyLocked)
+
+
+# --- a holder_id kept in a slot ------------------------------------------
+
+
+class _SlotHolderRedisLock(redis.RedisLock):
+    """Keeps ``holder_id`` in a slot instead of the instance dictionary."""
+
+    __slots__ = ('holder_id',)
+
+
+class _SlotHolderWithoutStateRedisLock(_SlotHolderRedisLock):
+    """Hands out its instance dictionary only, so the slot does not travel."""
+
+    def __getstate__(self) -> dict[str, typing.Any]:
+        return dict(vars(self))
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_of_a_lock_with_its_holder_id_in_a_slot_is_its_own_holder(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A twin gets its own ``holder_id`` wherever the class keeps it.
+
+    The copy of an idle lock is an independent lock. A twin that kept
+    the ``holder_id`` of the original in a slot answered for the
+    original on the wire, and its probe read the reply of the original
+    as a forged record of its own and stayed inconclusive.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: _SlotHolderRedisLock = _SlotHolderRedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+    assert 'holder_id' not in vars(lock)
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert type(twin) is _SlotHolderRedisLock
+    assert 'holder_id' not in vars(twin)
+    assert twin.holder_id != lock.holder_id
+    lock.acquire()
+    try:
+        assert [holder.holder_id for holder in twin.probe()] == [
+            lock.holder_id
+        ]
+    finally:
+        twin.release()
+        lock.release()
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_leaves_a_slot_the_state_left_out_empty(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A slot the state of a subclass does not carry is not filled in."""
+    decoding, _raw = _fake_server_pair()
+    lock: _SlotHolderWithoutStateRedisLock = _SlotHolderWithoutStateRedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert type(twin) is _SlotHolderWithoutStateRedisLock
+    assert not hasattr(twin, 'holder_id')

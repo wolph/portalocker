@@ -1411,9 +1411,13 @@ class RedisLock(utils.LockBase['RedisLock']):
         Every per-holder value the restored state carried over is
         replaced: the `holder_id`, the two Python locks, and whatever
         described a subscription. Only names the twin already has are
-        touched. A subclass whose state hooks leave an attribute out
-        gets a twin without it, as it did before `__copy__` existed,
-        instead of one this method completed behind its back.
+        touched, in its instance dictionary or in a slot the restored
+        state filled: a subclass that declares ``__slots__`` with one
+        of these names keeps the value there, and a twin that kept the
+        `holder_id` of the original in a slot was no holder of its own.
+        A subclass whose state hooks leave an attribute out gets a twin
+        without it, as it did before `__copy__` existed, instead of one
+        this method completed behind its back.
 
         A connection the original created is the original's to close,
         so the twin drops it. A connection the caller supplied stays
@@ -1446,9 +1450,14 @@ class RedisLock(utils.LockBase['RedisLock']):
             '_state_lock': threading.RLock(),
             '_mode_lock': threading.Lock(),
         }
+        slots: frozenset[str] = frozenset(_slot_names(type(twin)))
         for name, value in fresh.items():
             if name in restored:
                 restored[name] = value
+            elif name in slots and hasattr(twin, name):
+                # Stored through the slot itself, past a subclass's
+                # ``__setattr__``, like the dictionary entries above.
+                object.__setattr__(twin, name, value)
         if (
             self.close_connection
             and 'connection' in restored
