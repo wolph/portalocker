@@ -163,31 +163,46 @@ Unreleased:
    free channel where 4.4.2 acquired. An ``acquire`` with a timeout
    retries, takes longer, and ends in ``AlreadyLocked`` when every
    attempt misses the reply. The time includes opening the connection
-   the reply is read on, in every wait. The first hold on a client
-   also builds that connection object inside it, and so does a hold
-   after the client's connection arguments changed, a hold that waits
-   next to more waits than the client has seen at once, and every hold
-   of a lock that builds its own connection. A fenced grant or a
-   self-check ignores the lock's own reply when it is longer than the
-   frame bound, like any other frame. The locks on one client read
-   their replies through one extra connection pool, which stays for as
-   long as the client's pool does. That pool has the larger of the
-   client's ``max_connections`` and the default of its class, and the
-   ``timeout`` and ``queue_class`` of a client's
-   ``BlockingConnectionPool``, so reply waits no longer count against
-   the client's own limit. With more reply waits at one moment than
-   that, the waits beyond it fail as on 4.4.2, which failed more of
-   them: at once with ``MaxConnectionsError`` on a pool that raises,
-   and after the client's ``timeout`` on a blocking pool, where
-   ``probe`` raises ``ConnectionError``, ``acquire`` counts a failed
-   attempt, and a self-check reports its lock lost. A connection
-   argument that refers back to the client or its pool, as a streaming
-   credential provider does on redis-py 8, keeps both pools for the
-   life of the process, where 4.4.2 let the client's pool go with the
-   client. A connection in the extra pool is open only while a probe,
-   a self-check or the confirm of a fenced grant waits for replies. A
-   lock that builds its own connection has such a pool of its own,
-   until ``release``.
+   the reply is read on, in every wait. The first hold on a client also
+   builds that connection object inside it, and so does a hold after the
+   client's connection arguments changed, a hold that waits next to more
+   waits than the client has seen at once, a hold after a client's
+   ``BlockingConnectionPool`` was assigned another limit, wait or queue
+   class, and every hold of a lock that builds its own connection. A
+   fenced grant or a self-check ignores the lock's own reply when it is
+   longer than the frame bound, like any other frame. The locks on one
+   client read their replies through one extra connection pool, which
+   stays for as long as the client's pool does. For a client's
+   ``ConnectionPool`` that pool has no limit of its own: reply waits do
+   not count against the client's ``max_connections``, and many of them
+   at one moment open more connections to the server than that limit
+   allows. For a client's ``BlockingConnectionPool`` it has the larger
+   of the client's ``max_connections`` and the default of the class,
+   with the client's ``timeout`` and ``queue_class`` as they were when
+   it was built. A held lock and a lock that has probed keep the pool
+   they read on after the client's pool is assigned another limit, wait
+   or queue class, and a new lock follows the assignment. With more
+   reply waits at one moment than a blocking pool's limit, the waits
+   beyond it wait for a connection, and one that gets none within the
+   client's ``timeout`` fails: ``probe`` raises ``ConnectionError`` and
+   ``acquire`` counts a failed attempt. A self-check among them reports
+   its lock lost when its own time is used up, which can be sooner.
+   4.4.2 failed more probes and self-checks in that situation. It had no
+   reply to wait for in a fenced ``acquire`` of a free channel, so one
+   that fails this way acquired there. A blocking pool class whose
+   constructor takes these limits under other names gets a reply pool
+   with the limits of its class. A pool class that waits at its limit
+   without deriving from ``BlockingConnectionPool`` is taken for one
+   that raises, and its reply pool waits as its class does by itself. A
+   ``queue_class`` that hands out connections first in, first out builds
+   new connection objects in every hold until the reply pool is full. A
+   connection argument or a ``queue_class`` that refers back to the
+   client or its pool, as a streaming credential provider does on
+   redis-py 8, keeps both pools for the life of the process, where 4.4.2
+   let the client's pool go with the client. A connection in the extra
+   pool is open only while a probe, a self-check or the confirm of a
+   fenced grant waits for replies. A lock that builds its own connection
+   has such a pool of its own, until ``release``.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
