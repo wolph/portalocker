@@ -97,10 +97,10 @@ Unreleased:
    scripted ``pubsub()`` no longer answers ``probe``, while
    ``MagicMock(spec=redis.Redis)`` still does, and ``vars(lock)`` does
    not contain that client. ``RedisLock`` has no attribute for the
-   client either, so a subclass that keeps something of its own under
-   a name such as ``_response_client`` finds it untouched. A contended
-   ``acquire`` takes a few milliseconds longer, because a drain pass
-   reads on after the expected replies arrived.
+   client either, so a subclass that keeps something of its own in an
+   attribute named ``_response_client`` finds it untouched. A
+   contended ``acquire`` takes a few milliseconds longer, because a
+   drain pass reads on after the expected replies arrived.
  * What a subclass of ``RedisLock`` can notice in a copy or a pickle:
    a subclass with its own ``__getstate__`` and ``__setstate__`` is
    copied through them and pickles in every lock state as on 4.4.2, but
@@ -122,11 +122,11 @@ Unreleased:
    holds. A copy restored from a ``__getstate__`` that leaves out the
    lock's thread locks, in a class without ``__setstate__``, could not
    acquire or release on 4.4.2 either, and ``probe`` on it now raises
-   ``AttributeError`` as well. The fork hook does not reach a copy of
-   a lock whose class cannot be hashed (``__eq__`` without
-   ``__hash__``), that compares equal to its original, or that keeps
-   its thread locks in slots, so such a copy keeps its ``holder_id``
-   in a forked child.
+   ``AttributeError`` as well when the channel has a subscriber to
+   ask. The fork hook does not reach a copy of a lock whose class
+   cannot be hashed (``__eq__`` without ``__hash__``), that compares
+   equal to its original, or that keeps a thread lock in a slot, so
+   such a copy keeps its ``holder_id`` in a forked child.
  * What code that changes how a ``RedisLock`` answers pings can notice:
    ``channel_handler`` is looked up for every message, so a handler
    assigned to the instance after ``acquire`` takes effect, where 4.4.2
