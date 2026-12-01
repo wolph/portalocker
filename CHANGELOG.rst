@@ -96,13 +96,11 @@ Unreleased:
    instance dictionary, so a bare ``MagicMock()`` connection with a
    scripted ``pubsub()`` no longer answers ``probe``, while
    ``MagicMock(spec=redis.Redis)`` still does, and ``vars(lock)`` does
-   not contain that client. A contended ``acquire`` takes a few
-   milliseconds longer, because a drain pass reads on after the expected
-   replies arrived. With one lock object in several threads, ``probe``
-   on one thread while another thread acquires or releases through the
-   same object raises ``LockException`` more often than on 4.4.2, where
-   it also could: a reply that names the prober's own ``holder_id`` in
-   another mode counts as conflicting.
+   not contain that client. ``RedisLock`` has no attribute for the
+   client either, so a subclass that keeps something of its own under
+   a name such as ``_response_client`` finds it untouched. A contended
+   ``acquire`` takes a few milliseconds longer, because a drain pass
+   reads on after the expected replies arrived.
  * What a subclass of ``RedisLock`` can notice in a copy or a pickle:
    a subclass with its own ``__getstate__`` and ``__setstate__`` is
    copied through them and pickles in every lock state as on 4.4.2, but
@@ -117,10 +115,18 @@ Unreleased:
    was made from, as on 4.4.2. While that original holds the lock,
    ``probe`` on the unpickled one raises ``LockException`` where 4.4.2
    reported one holder, because a reply that names the prober's own
-   ``holder_id`` in another mode counts as conflicting. A copy of a
-   lock whose class cannot be hashed (``__eq__`` without ``__hash__``)
-   is not reached by the fork hook, so it keeps its ``holder_id`` in a
-   forked child.
+   ``holder_id`` in another mode counts as conflicting. The same holds
+   for a copy of a lock whose class supplies ``holder_id`` through a
+   property: the copy keeps the original's ``holder_id``, as on 4.4.2,
+   and ``probe`` on it raises ``LockException`` while the original
+   holds. A copy restored from a ``__getstate__`` that leaves out the
+   lock's thread locks, in a class without ``__setstate__``, could not
+   acquire or release on 4.4.2 either, and ``probe`` on it now raises
+   ``AttributeError`` as well. The fork hook does not reach a copy of
+   a lock whose class cannot be hashed (``__eq__`` without
+   ``__hash__``), that compares equal to its original, or that keeps
+   its thread locks in slots, so such a copy keeps its ``holder_id``
+   in a forked child.
  * What code that changes how a ``RedisLock`` answers pings can notice:
    ``channel_handler`` is looked up for every message, so a handler
    assigned to the instance after ``acquire`` takes effect, where 4.4.2
@@ -130,10 +136,16 @@ Unreleased:
    reports itself lost. A fenced acquire is confirmed by the lock's own
    reply: a subclass whose ``channel_handler`` raises or never replies
    gets ``AlreadyLocked`` from ``acquire`` on a lock built with
-   ``fencing=True``, and one that replies late waits for that reply. A
-   reply longer than the frame bound is ignored like any other frame,
-   the lock's own included. A lock that probed or runs self-checks
-   keeps one extra connection for the replies until ``release``.
+   ``fencing=True``, and one that replies late waits for that reply.
+   The wait is bounded by ``unavailable_timeout``. With ``fencing=True``
+   on a process too busy to deliver the reply in that time, a single
+   attempt such as ``acquire(timeout=0)`` raises ``AlreadyLocked`` on a
+   free channel where 4.4.2 acquired. An ``acquire`` with a timeout
+   retries, takes longer, and ends in ``AlreadyLocked`` when every
+   attempt misses the reply. A reply longer than the frame bound is
+   ignored like any other frame, the lock's own included. A lock that
+   probed or runs self-checks keeps one extra connection for the
+   replies until ``release``.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
