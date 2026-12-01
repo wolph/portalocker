@@ -117,16 +117,28 @@ Unreleased:
    reported one holder, because a reply that names the prober's own
    ``holder_id`` in another mode counts as conflicting. The same holds
    for a copy of a lock whose class supplies ``holder_id`` through a
-   property: the copy keeps the original's ``holder_id``, as on 4.4.2,
-   and ``probe`` on it raises ``LockException`` while the original
-   holds. A copy restored from a ``__getstate__`` that leaves out the
-   lock's thread locks, in a class without ``__setstate__``, could not
-   acquire or release on 4.4.2 either, and ``probe`` on it now raises
-   ``AttributeError`` as well when the channel has a subscriber to
-   ask. The fork hook does not reach a copy of a lock whose class
-   cannot be hashed (``__eq__`` without ``__hash__``), that compares
-   equal to its original, or that keeps a thread lock in a slot, so
-   such a copy keeps its ``holder_id`` in a forked child.
+   property that stores it under another name: the copy keeps the
+   original's ``holder_id``, as on 4.4.2, and ``probe`` on it raises
+   ``LockException`` while the original holds. A copy restored from a
+   ``__getstate__`` that leaves out the lock's thread locks, in a class
+   without ``__setstate__``, could not acquire or release on 4.4.2
+   either, and ``probe`` on it now raises ``AttributeError`` as well
+   when the channel has a subscriber to ask. A class that has a slot
+   in a parent class under the name of one of the lock's per-holder
+   attributes, such as ``holder_id``, sets a class attribute of the
+   same name, and leaves the name out of its state hooks gets a copy
+   with a fresh value for that name in its instance dictionary, where
+   4.4.2 left the class attribute to answer. The fork hook reaches a
+   lock whose constructor ran, and a copy made by the library's own
+   copy code that has both thread locks in its instance dictionary,
+   and keeps them in a set. It does not reach a lock that came about
+   without the constructor: one unpickled, one copied through a
+   subclass's own reduce hook, or one built without the base
+   constructor. Nor does it reach a copy of a lock whose class cannot
+   be hashed (``__eq__`` without ``__hash__``), a copy that lacks a
+   thread lock or keeps one in a slot, or a lock that compares equal
+   to one the set already holds, copied or not. Such a lock keeps its
+   ``holder_id`` in a forked child, as every lock did on 4.4.2.
  * What code that changes how a ``RedisLock`` answers pings can notice:
    ``channel_handler`` is looked up for every message, so a handler
    assigned to the instance after ``acquire`` takes effect, where 4.4.2
