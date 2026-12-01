@@ -98,7 +98,11 @@ Unreleased:
    ``MagicMock(spec=redis.Redis)`` still does, and ``vars(lock)`` does
    not contain that client. A contended ``acquire`` takes a few
    milliseconds longer, because a drain pass reads on after the expected
-   replies arrived.
+   replies arrived. With one lock object in several threads, ``probe``
+   on one thread while another thread acquires or releases through the
+   same object raises ``LockException`` more often than on 4.4.2, where
+   it also could: a reply that names the prober's own ``holder_id`` in
+   another mode counts as conflicting.
  * What a subclass of ``RedisLock`` can notice in a copy or a pickle:
    a subclass with its own ``__getstate__`` and ``__setstate__`` is
    copied through them and pickles in every lock state as on 4.4.2, but
