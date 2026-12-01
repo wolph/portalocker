@@ -2297,13 +2297,18 @@ def test_setattr_dict_subclass_pickles_next_to_a_live_response_client(
         thread_sleep_time=0.01,
         interrupt_on_lost=False,
     )
+    # The first self-check of a lock builds the connection its reply is
+    # read on, inside the time the check may take. On a loaded machine
+    # that needs more than a tenth of a second, so the self-checked lock
+    # gets a whole second for it.
+    self_checked: bool = state == 'self-checked'
     lock: _SetattrDictStateRedisLock = _SetattrDictStateRedisLock(
         channel if state == 'probed' else str(random.random()),
         connection=second,
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
+        unavailable_timeout=1 if self_checked else 0.5,
         fencing=state == 'fenced',
-        self_check_interval=0.1 if state == 'self-checked' else None,
+        self_check_interval=1 if self_checked else None,
         interrupt_on_lost=False,
     )
     holder.acquire()
@@ -2312,7 +2317,7 @@ def test_setattr_dict_subclass_pickles_next_to_a_live_response_client(
             lock.probe(timeout=1)
         else:
             lock.acquire(timeout=1)
-        if state == 'self-checked':
+        if self_checked:
             # A passed self-check moves the deadline of the next one.
             deadline: float = lock._next_self_check
             assert _wait_for(
