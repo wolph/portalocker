@@ -524,6 +524,143 @@ def _register_response_client(
     )
 
 
+class _SharedResponsePool(typing.NamedTuple):
+    """The reply pool derived from the connection pool of one caller."""
+
+    #: The caller's pool, weakly, so that an entry found under a reused
+    #: identity is never taken for the entry of the pool that has it now.
+    owner: weakref.ReferenceType[redis.connection.ConnectionPool]
+    #: The connection arguments of the caller's pool at derivation.
+    kwargs: dict[str, typing.Any]
+    #: The pool the reply subscriptions take their connections from.
+    pool: redis.connection.ConnectionPool
+
+
+#: The reply pool of every connection pool a caller handed to a lock, by
+#: the identity of that pool. On 4.4.2 the replies were read on the
+#: caller's own pool, which builds a connection object once and keeps
+#: it, so only the first hold on a client paid for one. A reply pool per
+#: lock builds one for every hold, inside the deadline of its first
+#: self-check or of its fenced confirm, and redis-py's connection set-up
+#: gives the GIL away often enough to use that deadline up in a busy
+#: process. So the locks on one caller's pool share one reply pool, and
+#: each still has a response client of its own on top of it, see
+#: `_response_clients`. An idle connection in a reply pool has no
+#: socket, because a reply subscription disconnects its connection
+#: before it hands it back. An entry lives as long as the caller's pool:
+#: `_forget_response_pool` removes it when that pool is collected, and
+#: nothing in an entry refers to the caller's pool or client strongly.
+#: The key is the identity and not the pool, so that no ``__hash__`` or
+#: ``__eq__`` of a caller's pool class is ever called. As with
+#: `_response_clients`, every read, write and removal is one dictionary
+#: operation on the pool's own key, so the table needs no lock, which a
+#: forked child would have to reinitialise and a weak reference callback
+#: could wait for. Two locks that derive at the same moment therefore
+#: each read on the pool they derived, and the one stored last serves
+#: the locks after them. A lock that built its own connection has a
+#: reply pool of its own, as before.
+_response_pools: dict[int, _SharedResponsePool] = {}
+
+
+def _forget_response_pool(
+    key: int,
+    reference: weakref.ReferenceType[redis.connection.ConnectionPool],
+) -> None:
+    """Drop the entry of a caller's pool that was collected.
+
+    The weak reference callback of an entry in `_response_pools`, so
+    that an entry cannot outlive the caller's pool and wait for a later
+    pool at the same address. The reply pool is only dropped here: its
+    idle connections have no socket, and redis-py closes the socket of
+    a connection that is garbage collected.
+
+    Args:
+        key: The identity the entry was stored under.
+        reference: The dead weak reference of that entry.
+    """
+    entry: _SharedResponsePool | None = _response_pools.get(key)
+    if entry is not None and entry.owner is reference:
+        _response_pools.pop(key, None)
+
+
+def _serves_caller_pool(
+    entry: _SharedResponsePool,
+    owner: redis.connection.ConnectionPool,
+    kwargs: dict[str, typing.Any],
+) -> bool:
+    """Report whether ``entry`` is the reply pool ``owner`` needs now.
+
+    The connection arguments are compared by identity, value for value.
+    No ``__eq__`` of a caller's object is called that way, so a value
+    that compares unequal to itself or raises still counts as unchanged
+    for as long as it is the same object. redis-py changes the arguments
+    of a live pool itself (a new retry policy, a new address during
+    maintenance), and a reply pool derived before such a change would
+    connect with the old ones.
+
+    Args:
+        entry: The entry found under the identity of ``owner``.
+        owner: The caller's pool.
+        kwargs: The connection arguments of ``owner`` as they are now.
+
+    Returns:
+        True when ``entry`` was derived from this very pool with these
+        very arguments and for the same pool and connection classes.
+    """
+    return (
+        entry.owner() is owner
+        and type(entry.pool) is type(owner)
+        and entry.pool.connection_class is owner.connection_class
+        and entry.kwargs.keys() == kwargs.keys()
+        and all(kwargs[key] is value for key, value in entry.kwargs.items())
+    )
+
+
+def _shared_response_pool(
+    owner: redis.connection.ConnectionPool,
+    kwargs: dict[str, typing.Any],
+    derive: typing.Callable[[], redis.connection.ConnectionPool],
+) -> redis.connection.ConnectionPool | None:
+    """Return the reply pool the locks on ``owner`` share.
+
+    The pool is derived on the first call for ``owner`` and again when
+    the entry no longer serves it (see `_serves_caller_pool`). A
+    replaced pool is dropped as it is. Nothing is disconnected: a reply
+    subscription still reading on it keeps its connection and
+    disconnects it when it closes, an idle connection in it has no
+    socket, and ``disconnect`` of a ``BlockingConnectionPool`` of
+    redis-py 5.0 takes the connections in use as well.
+
+    Args:
+        owner: The caller's pool.
+        kwargs: The connection arguments of ``owner``, used to tell
+            whether an existing entry still serves it.
+        derive: Builds a reply pool for ``owner``.
+
+    Returns:
+        The shared reply pool, or `None` for a pool that takes no weak
+        reference, which gets a reply pool per lock instead because
+        nothing could tell when its entry has to go.
+
+    Raises:
+        TypeError: Propagated from ``derive``, for a pool class that
+            rejects the arguments of the clone.
+    """
+    key: int = id(owner)
+    entry: _SharedResponsePool | None = _response_pools.get(key)
+    if entry is not None and _serves_caller_pool(entry, owner, kwargs):
+        return entry.pool
+    try:
+        reference: weakref.ReferenceType[redis.connection.ConnectionPool] = (
+            weakref.ref(owner, functools.partial(_forget_response_pool, key))
+        )
+    except TypeError:
+        return None
+    pool: redis.connection.ConnectionPool = derive()
+    _response_pools[key] = _SharedResponsePool(reference, kwargs, pool)
+    return pool
+
+
 def _keep_first_error(
     first_error: Exception | None,
     error: Exception,
@@ -2094,6 +2231,15 @@ class RedisLock(utils.LockBase['RedisLock']):
         attribute for it, as 4.4.2 had none, so the name
         ``_response_client`` stays free for a subclass to use.
 
+        The pool under the client is another matter. For a connection
+        the caller supplied it is the one reply pool of the caller's
+        pool, shared by every lock on it and kept for as long as the
+        caller's pool lives, so that only the first hold on a client
+        builds a connection object for its replies (see
+        `_response_pools`). A lock that built its own connection, and a
+        caller's pool that takes no weak reference, get a reply pool of
+        their own that goes with the client.
+
         A pool the derivation cannot clone (an exotic pool class, a
         cluster-style client without a pool) falls back to the command
         connection itself, which is what portalocker 4.4.2 read replies
@@ -2112,9 +2258,11 @@ class RedisLock(utils.LockBase['RedisLock']):
             )
             if registered is not None:
                 return registered
+        own_connection: bool = self.close_connection
+        shared_pool: redis.connection.ConnectionPool | None = None
         try:
             pool: redis.connection.ConnectionPool = connection.connection_pool
-            response_kwargs: dict[str, typing.Any] = {
+            caller_kwargs: dict[str, typing.Any] = {
                 key: value
                 for key, value in typing.cast(
                     'dict[str, typing.Any]',
@@ -2122,14 +2270,26 @@ class RedisLock(utils.LockBase['RedisLock']):
                 ).items()
                 if 'maint' not in key and key != 'connection_class'
             }
-            response_kwargs.update(
-                decode_responses=True,
-                encoding_errors='replace',
-                protocol=2,
+            derive: typing.Callable[[], redis.connection.ConnectionPool] = (
+                functools.partial(
+                    type(pool),
+                    connection_class=pool.connection_class,
+                    **{
+                        **caller_kwargs,
+                        'decode_responses': True,
+                        'encoding_errors': 'replace',
+                        'protocol': 2,
+                    },
+                )
             )
-            response_pool: redis.connection.ConnectionPool = type(pool)(
-                connection_class=pool.connection_class,
-                **response_kwargs,
+            if not own_connection:
+                shared_pool = _shared_response_pool(
+                    pool,
+                    caller_kwargs,
+                    derive,
+                )
+            response_pool: redis.connection.ConnectionPool = (
+                derive() if shared_pool is None else shared_pool
             )
         except (TypeError, AttributeError):
             return connection
@@ -2143,9 +2303,12 @@ class RedisLock(utils.LockBase['RedisLock']):
             if existing is None:
                 _register_response_client(self, response_client)
                 return response_client
-        # Another thread derived one first; keep that one.
+        # Another thread derived one first, so keep that one. A pool of
+        # this lock's own is unused and goes with the client, the pool
+        # the locks on a caller's connection share is left alone.
         response_client.close()
-        response_pool.disconnect()
+        if shared_pool is None:
+            response_pool.disconnect()
         return existing
 
     def _close_response_client(
@@ -2159,8 +2322,10 @@ class RedisLock(utils.LockBase['RedisLock']):
         them is disconnected by the ``close`` of its own subscription,
         in the ``finally`` of `_collect_lock_holders` and
         `_await_own_echo`. A connection still in use at this point
-        therefore belongs to a probe in flight on another thread of
-        this lock object. Disconnecting the pool took that connection
+        therefore belongs to a probe in flight on another thread, of
+        this lock object or of another lock on the same caller's pool,
+        which reads its replies on the same pool (see
+        `_response_pools`). Disconnecting the pool took that connection
         away under its read: the replies to the ping were lost, and the
         read raised whatever the connection class raises on a closed
         socket, out of ``probe`` or ``acquire``. On 4.4.2 the replies

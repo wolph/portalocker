@@ -30,6 +30,7 @@ import logging
 import os
 import pickle
 import random
+import signal
 import threading
 import time
 import typing
@@ -38,7 +39,7 @@ import weakref
 import fakeredis
 import pytest
 from redis import client
-from redis.connection import ConnectionPool
+from redis.connection import BlockingConnectionPool, ConnectionPool
 
 import portalocker
 from portalocker import exceptions, redis, utils
@@ -3025,3 +3026,1059 @@ def test_copy_leaves_an_empty_slot_empty_whatever_getattr_answers(
     with pytest.raises(AttributeError):
         slot.__get__(twin, type(twin))
     assert twin.holder_id == 'default-of-the-class'
+
+
+# --- a later hold on a caller's client ------------------------------------
+
+#: Seconds a deadline under test may take below: the self-check interval
+#: and ``unavailable_timeout`` of the locks.
+_REUSE_BUDGET: float = 0.5
+
+#: Seconds a connection object takes to build during a later hold. Twice
+#: the budget, so a connection built inside a deadline always uses that
+#: deadline up, with no load on the machine and no race.
+_REUSE_BUILD_DELAY: float = 1.0
+
+
+class _Construction:
+    """What a `_SlowToBuild` connection does when it is built."""
+
+    def __init__(self) -> None:
+        self.count: int = 0
+        self.delay: float = 0.0
+
+
+class _SlowToBuild:
+    """Connection mixin that counts its constructions and can slow them.
+
+    A pool hands ``construction`` to every connection it builds, and a
+    pool the lock derives from the pool of the caller copies that
+    keyword with the rest. The connections of the subscription and of
+    the replies therefore report to the same object as the caller's.
+    """
+
+    def __init__(
+        self,
+        *args: typing.Any,
+        construction: _Construction,
+        **kwargs: typing.Any,
+    ) -> None:
+        construction.count += 1
+        time.sleep(construction.delay)
+        super().__init__(*args, **kwargs)
+
+
+def _slow_to_build_client(construction: _Construction) -> client.Redis:
+    """Return a client of a caller whose connections are `_SlowToBuild`."""
+    pool: ConnectionPool = fakeredis.FakeStrictRedis(
+        server=fakeredis.FakeServer(),
+        decode_responses=True,
+    ).connection_pool
+    connection_class: typing.Any = type(
+        '_SlowToBuildConnection',
+        (_SlowToBuild, pool.connection_class),
+        {},
+    )
+    kwargs: dict[str, typing.Any] = {
+        **pool.connection_kwargs,
+        'construction': construction,
+    }
+    return client.Redis(
+        connection_pool=ConnectionPool(
+            connection_class=connection_class,
+            **kwargs,
+        ),
+    )
+
+
+def _reuse_lock(
+    connection: client.Redis,
+    **kwargs: typing.Any,
+) -> redis.RedisLock:
+    """Return a lock on a new channel of the caller's ``connection``."""
+    return redis.RedisLock(
+        str(random.random()),
+        connection=connection,
+        thread_sleep_time=0.01,
+        unavailable_timeout=_REUSE_BUDGET,
+        interrupt_on_lost=False,
+        **kwargs,
+    )
+
+
+@pytest.mark.parametrize(
+    'same_lock',
+    [False, True],
+    ids=['new-lock', 'same-lock'],
+)
+def test_later_hold_builds_no_connection_inside_its_first_self_check(
+    monkeypatch: pytest.MonkeyPatch,
+    same_lock: bool,
+) -> None:
+    """The first self-check of a later hold passes on slow connections.
+
+    An application keeps one client and uses it for one lock after
+    another, a new `RedisLock` per hold or the same one acquired again.
+    On 4.4.2 the replies were read on the pool of that client, which
+    builds a connection object once and keeps it, so only the first
+    hold on a client paid for one inside the deadline of its first
+    self-check. A later hold that builds a client, a pool or a
+    connection for its replies again pays that inside every first
+    check, which loses a healthy lock as soon as the process is busy.
+    Here every connection object built during the later hold takes
+    twice as long as the check may take.
+    """
+    construction: _Construction = _Construction()
+    connection: client.Redis = _slow_to_build_client(construction)
+    lock: redis.RedisLock = _reuse_lock(
+        connection,
+        self_check_interval=_REUSE_BUDGET,
+    )
+    outcomes: list[str] = _shared._record_self_check_outcomes(
+        monkeypatch,
+        lock,
+    )
+    lock.acquire(timeout=0)
+    try:
+        assert _wait_for(lambda: bool(outcomes) or lock.lost)
+        assert outcomes[:1] == ['passed']
+    finally:
+        lock.release()
+    if same_lock:
+        outcomes.clear()
+    else:
+        lock = _reuse_lock(connection, self_check_interval=_REUSE_BUDGET)
+        outcomes = _shared._record_self_check_outcomes(monkeypatch, lock)
+
+    construction.delay = _REUSE_BUILD_DELAY
+    try:
+        lock.acquire(timeout=0)
+        try:
+            assert _wait_for(lambda: bool(outcomes) or lock.lost)
+            assert outcomes[:1] == ['passed']
+            assert not lock.lost
+        finally:
+            lock.release()
+    finally:
+        construction.delay = 0.0
+
+
+@pytest.mark.parametrize(
+    'same_lock',
+    [False, True],
+    ids=['new-lock', 'same-lock'],
+)
+def test_later_hold_builds_no_connection_inside_its_fenced_confirm(
+    same_lock: bool,
+) -> None:
+    """A fenced ``acquire(timeout=0)`` of a later hold wins a free channel.
+
+    The confirm of a fenced grant waits `unavailable_timeout` for the
+    echo of the lock, and 4.4.2 had no such wait. A later hold on the
+    client of a caller therefore must not build a client, a pool or a
+    connection for its replies inside that wait: when the building
+    alone uses the wait up, no ping is published and the acquire of a
+    free channel raises `AlreadyLocked`. Here every connection object
+    built during the later hold takes twice as long as the wait.
+    """
+    construction: _Construction = _Construction()
+    connection: client.Redis = _slow_to_build_client(construction)
+    lock: redis.RedisLock = _reuse_lock(connection, fencing=True)
+    lock.acquire(timeout=0)
+    lock.release()
+    if not same_lock:
+        lock = _reuse_lock(connection, fencing=True)
+
+    construction.delay = _REUSE_BUILD_DELAY
+    try:
+        lock.acquire(timeout=0)
+        try:
+            assert lock.fence_token is not None
+            lock.ensure_held()
+        finally:
+            lock.release()
+    finally:
+        construction.delay = 0.0
+
+
+# --- the reply pool the locks on one caller's pool share -------------------
+
+
+class _RecordingPool(ConnectionPool):
+    """A pool that records every ``disconnect`` it is asked for."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        self.disconnect_calls: list[bool] = []
+        super().__init__(*args, **kwargs)
+
+    def disconnect(self, inuse_connections: bool = True) -> None:
+        self.disconnect_calls.append(inuse_connections)
+        super().disconnect(inuse_connections)
+
+
+class _RecordingBlockingPool(BlockingConnectionPool):
+    """A blocking pool that records every ``disconnect`` it is asked for."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        self.disconnect_calls: list[bool] = []
+        super().__init__(*args, **kwargs)  # type: ignore[no-untyped-call]
+
+    def disconnect(self, inuse_connections: bool = True) -> None:
+        self.disconnect_calls.append(inuse_connections)
+        super().disconnect(inuse_connections)
+
+
+class _OldSignaturePool(_RecordingBlockingPool):
+    """A pool whose ``disconnect`` takes no argument.
+
+    That is ``BlockingConnectionPool`` on redis-py 5.0, where the call
+    disconnects the connections in use as well.
+    """
+
+    def disconnect(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        if args or kwargs:
+            raise TypeError('disconnect() takes 1 positional argument')
+        super().disconnect()
+
+
+def _caller_client(
+    pool_class: type[ConnectionPool] = _RecordingPool,
+    client_class: type[client.Redis] = client.Redis,
+    **pool_kwargs: typing.Any,
+) -> client.Redis:
+    """Return a caller's client on a new fake server and its own pool."""
+    pool: ConnectionPool = fakeredis.FakeStrictRedis(
+        server=fakeredis.FakeServer(),
+        decode_responses=True,
+    ).connection_pool
+    return client_class(
+        connection_pool=pool_class(
+            connection_class=pool.connection_class,
+            **{**pool.connection_kwargs, **pool_kwargs},
+        ),
+    )
+
+
+def _another_client(connection: client.Redis) -> client.Redis:
+    """Return a client of somebody else on the server of ``connection``."""
+    kwargs: typing.Any = connection.get_connection_kwargs()
+    return fakeredis.FakeStrictRedis(
+        server=kwargs['server'],
+        decode_responses=True,
+    )
+
+
+def _reply_pool(lock: redis.RedisLock, connection: client.Redis) -> typing.Any:
+    """Return the pool ``lock`` reads its replies on, deriving it if new."""
+    return lock._get_response_client(connection).connection_pool
+
+
+def _shared_entry(
+    connection: client.Redis,
+) -> redis._SharedResponsePool | None:
+    """Return the entry the module keeps for the caller's pool, if any."""
+    entry: redis._SharedResponsePool | None = redis._response_pools.get(
+        id(connection.connection_pool)
+    )
+    if entry is None or entry.owner() is not connection.connection_pool:
+        return None
+    return entry
+
+
+def _shared_reply_pool(connection: client.Redis) -> typing.Any:
+    """Return the reply pool the module keeps for the caller's pool."""
+    entry: redis._SharedResponsePool | None = _shared_entry(connection)
+    assert entry is not None
+    return entry.pool
+
+
+def test_locks_on_one_callers_pool_share_a_reply_pool_not_a_client() -> None:
+    """One reply pool per caller's pool, one response client per lock.
+
+    The connection objects live in the pool, so that is what the locks
+    share and what outlives a ``release``. The client on top of it
+    stays the lock's own and goes at its ``release``, as before.
+    """
+    connection: client.Redis = _caller_client()
+    first: redis.RedisLock = _reuse_lock(connection)
+    second: redis.RedisLock = _reuse_lock(connection)
+
+    first_client: client.Redis = first._get_response_client(connection)
+    second_client: client.Redis = second._get_response_client(connection)
+
+    assert first_client is not second_client
+    assert first_client.connection_pool is second_client.connection_pool
+    assert first_client.connection_pool is not connection.connection_pool
+    assert _shared_reply_pool(connection) is first_client.connection_pool
+    shared: typing.Any = _shared_reply_pool(connection)
+    first.release()
+    second.release()
+    assert redis._registered_response_client(first) is None
+    assert redis._registered_response_client(second) is None
+    assert _shared_reply_pool(connection) is shared
+    assert _reply_pool(_reuse_lock(connection), connection) is shared
+    assert shared.disconnect_calls == []
+
+
+def test_lock_with_its_own_connection_has_a_reply_pool_of_its_own() -> None:
+    """A lock that built its connection shares nothing and leaves nothing."""
+    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+    other: redis.RedisLock = redis.RedisLock(str(random.random()))
+    connection: client.Redis = lock.get_connection()
+
+    pool: typing.Any = _reply_pool(lock, connection)
+
+    assert pool is not connection.connection_pool
+    assert _reply_pool(other, connection) is not pool
+    assert _shared_entry(connection) is None
+    lock.release()
+    other.release()
+
+
+def _bare_pool_client(
+    pool_class: type[ConnectionPool],
+    client_class: type[client.Redis] = client.Redis,
+) -> client.Redis:
+    """Return a client on a pool of ``pool_class`` that never connects.
+
+    The connection class is the one of redis-py, and nothing listens on
+    port 1.
+    """
+    return client_class(connection_pool=pool_class(port=1))
+
+
+def _fake_caller_client() -> client.Redis:
+    """Return a client as a caller of fakeredis builds it."""
+    return fakeredis.FakeStrictRedis(
+        server=fakeredis.FakeServer(),
+        decode_responses=True,
+    )
+
+
+@pytest.mark.parametrize(
+    ('build', 'hold'),
+    [
+        (lambda: _bare_pool_client(ConnectionPool), False),
+        (lambda: _bare_pool_client(BlockingConnectionPool), False),
+        # Never connected: nothing listens on port 1.
+        (lambda: client.Redis(port=1), False),
+        (_fake_caller_client, True),
+        (_caller_client, True),
+    ],
+    ids=['pool', 'blocking-pool', 'plain-client', 'fakeredis', 'own-pool'],
+)
+def test_reply_pool_goes_when_the_callers_pool_is_collected(
+    build: typing.Callable[[], client.Redis],
+    hold: bool,
+) -> None:
+    """Nothing the module keeps holds a caller's pool or client alive.
+
+    The entry of a caller's pool keeps the reply pool and the
+    connection arguments it was derived from. Neither may reach back
+    to the caller's pool or client, or the entry would never go.
+    """
+    connection: client.Redis = build()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    if hold:
+        lock.acquire(timeout=0)
+        lock.probe()
+    caller: weakref.ReferenceType[client.Redis] = weakref.ref(connection)
+    caller_pool: weakref.ReferenceType[ConnectionPool] = weakref.ref(
+        connection.connection_pool
+    )
+    reply_pool: weakref.ReferenceType[typing.Any] = weakref.ref(
+        _reply_pool(lock, connection)
+    )
+    assert _shared_entry(connection) is not None
+    key: int = id(connection.connection_pool)
+    lock.release()
+    assert reply_pool() is not None
+
+    del lock, connection
+    # A pool of redis-py sits in a reference cycle, so only the cyclic
+    # collector frees it. More than one pass for PyPy, see above.
+    for _ in range(3):
+        gc.collect()
+
+    assert caller() is None
+    assert caller_pool() is None
+    assert reply_pool() is None
+    assert key not in redis._response_pools
+
+
+class _BrokenEquality(_Construction):
+    """A value in the connection arguments that cannot be compared."""
+
+    def __init__(self, raises: bool) -> None:
+        super().__init__()
+        self.raises: bool = raises
+
+    def __eq__(self, other: object) -> bool:
+        if self.raises:
+            raise RuntimeError('compared')
+        return False
+
+
+@pytest.mark.parametrize(
+    'raises',
+    [False, True],
+    ids=['unequal-to-itself', 'raises'],
+)
+def test_reply_pool_is_reused_whatever_a_value_says_of_itself(
+    raises: bool,
+) -> None:
+    """The connection arguments are compared by identity, never by value."""
+    construction: _BrokenEquality = _BrokenEquality(raises)
+    if raises:
+        with pytest.raises(RuntimeError, match='compared'):
+            assert construction != construction
+    else:
+        assert construction != construction
+    connection: client.Redis = _slow_to_build_client(construction)
+    pools: list[typing.Any] = []
+    for _ in range(3):
+        lock: redis.RedisLock = _reuse_lock(connection)
+        pools.append(_reply_pool(lock, connection))
+        lock.release()
+
+    assert pools[1] is pools[0]
+    assert pools[2] is pools[0]
+    assert _shared_reply_pool(connection) is pools[0]
+
+
+class _FreshKwargsRedis(client.Redis):
+    """A client whose connection arguments are new objects at every call."""
+
+    def get_connection_kwargs(self) -> dict[str, typing.Any]:
+        kwargs: dict[str, typing.Any] = dict(super().get_connection_kwargs())
+        kwargs['encoding'] = str(b'utf-8', 'ascii')
+        return kwargs
+
+
+@pytest.mark.parametrize(
+    'pool_class',
+    [_RecordingPool, _RecordingBlockingPool, _OldSignaturePool],
+)
+def test_changed_arguments_replace_the_reply_pool_and_leave_it_alone(
+    pool_class: type[ConnectionPool],
+) -> None:
+    """One entry per caller's pool, however often its arguments change.
+
+    A reply pool derived from other arguments than the caller's pool
+    has now would connect with the old ones. It is replaced and the
+    table does not grow. No ``disconnect`` is asked of the replaced
+    pool: on a ``BlockingConnectionPool`` of redis-py 5.0 that call
+    takes the connections in use as well, and takes no argument to say
+    otherwise. The lock never reads its replies on the caller's command
+    connection because of it. What the replaced pool leaves behind is a
+    reply subscription that keeps reading on its connection, and idle
+    connections that have no socket.
+    """
+    connection: client.Redis = _caller_client(
+        pool_class,
+        client_class=_FreshKwargsRedis,
+    )
+    first: redis.RedisLock = _reuse_lock(connection)
+    first_client: client.Redis = first._get_response_client(connection)
+    assert first_client is not connection
+    channel: str = str(random.random())
+    reading: client.PubSub = first._get_pubsub(first_client)
+    reading.subscribe(channel)
+    finished: client.PubSub = first._get_pubsub(first_client)
+    finished.subscribe(str(random.random()))
+    idle: typing.Any = finished.connection
+    finished.close()
+    pools: list[typing.Any] = [first_client.connection_pool]
+    sizes: list[int] = [len(redis._response_pools)]
+    for _ in range(2):
+        lock: redis.RedisLock = _reuse_lock(connection)
+        response_client: client.Redis = lock._get_response_client(connection)
+        assert response_client is not connection
+        pools.append(response_client.connection_pool)
+        sizes.append(len(redis._response_pools))
+        lock.release()
+
+    assert len({id(pool) for pool in pools}) == 3
+    assert [pool.disconnect_calls for pool in pools] == [[], [], []]
+    assert _shared_reply_pool(connection) is pools[2]
+    # Other tests' pools may be collected meanwhile, so never larger.
+    assert sizes[2] <= sizes[0]
+    assert idle._sock is None
+    received: list[typing.Any] = []
+
+    def spam_arrived() -> bool:
+        message: typing.Any = reading.get_message(timeout=0.1)
+        if message is not None and message['type'] == 'message':
+            received.append(message['data'])
+        return bool(received)
+
+    try:
+        assert _another_client(connection).publish(channel, 'spam') == 1
+        assert _wait_for(spam_arrived)
+        assert received == ['spam']
+    finally:
+        reading.close()
+        first.release()
+
+
+@pytest.mark.parametrize(
+    'pool_class',
+    [ConnectionPool, BlockingConnectionPool],
+)
+def test_changed_arguments_replace_the_reply_pool_of_a_redis_py_pool(
+    pool_class: type[ConnectionPool],
+) -> None:
+    """The pool classes of redis-py itself are replaced the same way.
+
+    Nothing connects here. Replacing the entry raises nothing on any
+    supported redis-py, so the lock never reads its replies on the
+    caller's command connection because of it.
+    """
+    connection: client.Redis = _bare_pool_client(pool_class, _FreshKwargsRedis)
+    pools: list[typing.Any] = []
+    for _ in range(3):
+        lock: redis.RedisLock = _reuse_lock(connection)
+        response_client: client.Redis = lock._get_response_client(connection)
+        assert response_client is not connection
+        pools.append(response_client.connection_pool)
+        lock.release()
+
+    assert len({id(pool) for pool in pools}) == 3
+    assert {type(pool) for pool in pools} == {pool_class}
+    assert _shared_reply_pool(connection) is pools[2]
+
+
+class _ValueEqualPool(_RecordingPool):
+    """A pool that equals every other pool of its class."""
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _ValueEqualPool)
+
+    def __hash__(self) -> int:
+        return 1
+
+
+class _UnhashablePool(_RecordingPool):
+    """A pool that defines equality and with it loses its hash."""
+
+    def __eq__(self, other: object) -> bool:
+        return self is other
+
+
+class _NeverComparedPool(_RecordingPool):
+    """A pool that can be neither hashed nor compared."""
+
+    def __eq__(self, other: object) -> bool:
+        raise RuntimeError('compared')
+
+    def __hash__(self) -> int:
+        raise RuntimeError('hashed')
+
+
+@pytest.mark.parametrize(
+    'pool_class',
+    [_ValueEqualPool, _UnhashablePool, _NeverComparedPool],
+)
+def test_reply_pool_is_found_by_the_identity_of_the_callers_pool(
+    pool_class: type[ConnectionPool],
+) -> None:
+    """No ``__hash__`` or ``__eq__`` of a caller's pool class is called.
+
+    An entry counts for the very pool it was derived from and for no
+    other, whatever the pool says of itself: equal to every pool of its
+    class, without a hash, or raising from both.
+    """
+    callers: list[client.Redis] = [
+        _caller_client(pool_class),
+        _caller_client(pool_class),
+    ]
+    locks: list[redis.RedisLock] = [
+        _reuse_lock(connection) for connection in callers * 2
+    ]
+
+    pools: list[typing.Any] = [
+        _reply_pool(lock, connection)
+        for lock, connection in zip(locks, callers * 2, strict=True)
+    ]
+
+    assert pools[0] is not pools[1]
+    assert pools[2:] == pools[:2]
+    assert pools[0] is not callers[0].connection_pool
+    assert _shared_reply_pool(callers[0]) is pools[0]
+    assert _shared_reply_pool(callers[1]) is pools[1]
+    assert [pool.disconnect_calls for pool in pools] == [[]] * 4
+    for lock in locks:
+        lock.release()
+
+
+def test_entry_under_a_reused_identity_is_not_taken_for_this_pool() -> None:
+    """An entry counts only while its weak reference names this pool.
+
+    The two pools have the very same connection arguments and classes,
+    so only the weak reference tells the entry of one from the other.
+    """
+    first: client.Redis = _caller_client()
+    first_pool: ConnectionPool = first.connection_pool
+    second: client.Redis = client.Redis(
+        connection_pool=_RecordingPool(
+            connection_class=first_pool.connection_class,
+            **first_pool.connection_kwargs,
+        ),
+    )
+    first_lock: redis.RedisLock = _reuse_lock(first)
+    second_lock: redis.RedisLock = _reuse_lock(second)
+    first_reply: typing.Any = _reply_pool(first_lock, first)
+    # As if the second pool had been built at the address of the first.
+    redis._response_pools[id(second.connection_pool)] = redis._response_pools[
+        id(first_pool)
+    ]
+
+    second_reply: typing.Any = _reply_pool(second_lock, second)
+
+    assert second_reply is not first_reply
+    assert _shared_reply_pool(second) is second_reply
+    assert _shared_reply_pool(first) is first_reply
+    first_lock.release()
+    second_lock.release()
+
+
+def test_pool_without_weak_references_is_not_kept() -> None:
+    """Nothing is stored for a pool whose end nothing could notice."""
+    owner: typing.Any = object()
+    with pytest.raises(TypeError):
+        weakref.ref(owner)
+    derived: list[ConnectionPool] = []
+
+    def derive() -> ConnectionPool:
+        derived.append(ConnectionPool())
+        return derived[-1]
+
+    assert redis._shared_response_pool(owner, {}, derive) is None
+    assert derived == []
+    assert id(owner) not in redis._response_pools
+
+
+def test_callers_pool_that_is_not_kept_gets_a_reply_pool_per_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's pool the table cannot keep still gets the reply client.
+
+    The replies must not fall back to the caller's command connection
+    for it: the pool can be cloned, only its end cannot be noticed.
+    """
+    monkeypatch.setattr(redis, '_shared_response_pool', lambda *args: None)
+    connection: client.Redis = _caller_client()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    other: redis.RedisLock = _reuse_lock(connection)
+
+    response_client: client.Redis = lock._get_response_client(connection)
+
+    assert response_client is not connection
+    kwargs: typing.Any = response_client.get_connection_kwargs()
+    assert kwargs.get('encoding_errors') == 'replace'
+    assert kwargs.get('decode_responses') is True
+    assert _reply_pool(other, connection) is not (
+        response_client.connection_pool
+    )
+    assert _shared_entry(connection) is None
+    lock.release()
+    other.release()
+
+
+def test_two_derivations_at_the_same_moment_each_keep_their_pool() -> None:
+    """The table has no lock, so two threads may derive for one pool.
+
+    Each then reads on the pool it derived, the one stored last serves
+    the locks after them, and nothing is disconnected under the other.
+    """
+    connection: client.Redis = _caller_client()
+    owner: ConnectionPool = connection.connection_pool
+    kwargs: dict[str, typing.Any] = {}
+    derived: list[_RecordingPool] = []
+
+    def derive() -> ConnectionPool:
+        derived.append(_RecordingPool(connection_class=owner.connection_class))
+        return derived[-1]
+
+    def racing() -> ConnectionPool:
+        # Another thread derives and stores in the middle of this one.
+        assert (
+            redis._shared_response_pool(owner, kwargs, derive) is (derived[0])
+        )
+        return derive()
+
+    assert redis._shared_response_pool(owner, kwargs, racing) is derived[1]
+    assert _shared_reply_pool(connection) is derived[1]
+    assert redis._shared_response_pool(owner, kwargs, derive) is derived[1]
+    assert [pool.disconnect_calls for pool in derived] == [[], []]
+
+
+def test_late_callback_of_an_older_entry_leaves_the_newer_entry() -> None:
+    """Only the dead reference of the stored entry removes that entry."""
+    connection: client.Redis = _caller_client()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    pool: typing.Any = _reply_pool(lock, connection)
+    key: int = id(connection.connection_pool)
+    older: weakref.ReferenceType[ConnectionPool] = weakref.ref(
+        connection.connection_pool,
+        lambda _reference: None,
+    )
+
+    redis._forget_response_pool(key, older)
+
+    assert _shared_reply_pool(connection) is pool
+    entry: redis._SharedResponsePool | None = _shared_entry(connection)
+    assert entry is not None
+    redis._forget_response_pool(key, entry.owner)
+    assert _shared_entry(connection) is None
+    redis._forget_response_pool(key, entry.owner)
+    lock.release()
+
+
+def test_response_client_race_leaves_the_shared_reply_pool_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The thread that loses the race for the client disconnects nothing."""
+    connection: client.Redis = _caller_client()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    winner: client.Redis = _another_client(connection)
+    original: typing.Callable[..., typing.Any] = redis._shared_response_pool
+
+    def racing(*args: typing.Any) -> typing.Any:
+        pool: typing.Any = original(*args)
+        # The other thread registers its client while this one derives.
+        redis._register_response_client(lock, winner)
+        return pool
+
+    monkeypatch.setattr(redis, '_shared_response_pool', racing)
+
+    assert lock._get_response_client(connection) is winner
+    assert _shared_reply_pool(connection).disconnect_calls == []
+    lock.release()
+
+
+class _ReleaseAnotherLockAtThePing(_ReleaseAtThePing):
+    """Releases another lock on the same connection at the first ping.
+
+    The other lock has probed before, so it has a response client on
+    the reply pool the lock under test reads on.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        connection: client.Redis = self.lock.get_connection()
+        self.other: redis.RedisLock = _reuse_lock(connection)
+        self.reply_pool: typing.Any = _reply_pool(self.other, connection)
+        self.disconnects: list[tuple[typing.Any, ...]] = []
+        setattr(  # noqa: B010
+            self.reply_pool,
+            'disconnect',
+            lambda *args, **kwargs: self.disconnects.append((args, kwargs)),
+        )
+
+    def _release(self) -> None:
+        self.other.release()
+
+
+@pytest.mark.parametrize('operation', ['probe', 'acquire'])
+def test_release_of_another_lock_keeps_a_probe_in_flight_listening(
+    operation: str,
+) -> None:
+    """A probe keeps its reply subscription through another lock's release.
+
+    Two locks on one caller's connection share a reply pool. While the
+    first is between the ping and the replies of ``probe`` or
+    ``acquire``, the second is released. The reply of the holder must
+    still reach the subscription the first reads, and nothing may
+    disconnect the pool they share.
+    """
+    scene: _ReleaseAnotherLockAtThePing = _ReleaseAnotherLockAtThePing()
+    assert _reply_pool(scene.lock, scene.lock.get_connection()) is (
+        scene.reply_pool
+    )
+    scene.holder.acquire()
+    outcome: object
+    try:
+        if operation == 'probe':
+            outcome = [holder.holder_id for holder in scene.lock.probe()]
+        else:
+            outcome = scene.lock.acquire()
+    except exceptions.LockException as error:
+        outcome = error
+    finally:
+        scene.lock.release()
+        scene.holder.release()
+
+    assert redis._registered_response_client(scene.other) is None
+    assert scene.disconnects == []
+    assert scene.receivers == [1]
+    assert scene.reply_subscribers() == 0
+    if operation == 'probe':
+        assert outcome == [scene.holder.holder_id]
+    else:
+        assert isinstance(outcome, exceptions.AlreadyLocked)
+
+
+def test_hostile_frames_do_not_spoil_the_connection_for_the_next_lock() -> (
+    None
+):
+    """A reply connection that read hostile frames serves the next lock.
+
+    The locks on one caller's connection take their reply connections
+    from one pool, so the connection object one lock read an undecodable
+    frame and a frame over the frame bound on is the one the next lock
+    draws. The next lock must probe conclusively on it. Every reply
+    subscription disconnects its connection when it closes, so nothing
+    of the frames is left in it.
+    """
+    construction: _Construction = _Construction()
+    connection: client.Redis = _slow_to_build_client(construction)
+    raw: client.Redis = fakeredis.FakeStrictRedis(
+        server=typing.cast('typing.Any', connection.get_connection_kwargs())[
+            'server'
+        ],
+    )
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=_another_client(connection),
+        thread_sleep_time=0.01,
+    )
+    first: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=connection,
+        thread_sleep_time=0.01,
+        unavailable_timeout=_REUSE_BUDGET,
+    )
+    second: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=connection,
+        thread_sleep_time=0.01,
+        unavailable_timeout=_REUSE_BUDGET,
+    )
+    delivered: list[int] = []
+    publish: typing.Callable[..., int] = connection.publish
+
+    def hostile(target: str, message: str) -> int:
+        """Put the hostile frames on the reply channel ahead of the ping."""
+        response_channel: str = json.loads(message)['response_channel']
+        delivered.append(raw.publish(response_channel, b'\xff\xfe\xfd'))
+        delivered.append(
+            raw.publish(
+                response_channel,
+                'x' * (first._max_frame_chars() + 1),
+            )
+        )
+        return publish(target, message)
+
+    holder.acquire()
+    try:
+        setattr(connection, 'publish', hostile)  # noqa: B010
+        try:
+            # What this probe makes of the two frames is not the point
+            # here, and it differs between redis-py releases.
+            first.probe()
+        finally:
+            setattr(connection, 'publish', publish)  # noqa: B010
+            first.release()
+        # One receiver each: the reply subscription of the first probe,
+        # which had both frames ahead of the reply of the holder.
+        assert delivered == [1, 1]
+        built: int = construction.count
+
+        holders: list[redis.RedisLockHolder] = second.probe()
+
+        assert [found.holder_id for found in holders] == [holder.holder_id]
+        # No connection object was built for it: the second probe read
+        # on the one the first probe left in the pool.
+        assert construction.count == built
+    finally:
+        second.release()
+        holder.release()
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='os.fork is POSIX-only')
+def test_forked_child_derives_its_own_reply_connections() -> None:
+    """A forked child reads its replies on connections of its own.
+
+    The parent has one reply subscription open and one reply connection
+    idle in the pool, and another thread is in the middle of a
+    derivation for another pool at the fork. The table has no lock the
+    child could inherit locked, so the child must get through, and the
+    connection it reads on must be neither of the two its parent built.
+    """
+    connection: client.Redis = _caller_client()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    response_client: client.Redis = lock._get_response_client(connection)
+    in_flight: client.PubSub = lock._get_pubsub(response_client)
+    in_flight.subscribe(str(random.random()))
+    finished: client.PubSub = lock._get_pubsub(response_client)
+    finished.subscribe(str(random.random()))
+    parents: list[typing.Any] = [in_flight.connection, finished.connection]
+    finished.close()
+    reply_pool: typing.Any = response_client.connection_pool
+    assert parents[0] is not parents[1]
+    assert reply_pool._available_connections == [parents[1]]
+    other: client.Redis = _caller_client()
+    released: threading.Event = threading.Event()
+    inside: threading.Event = threading.Event()
+
+    def parked() -> ConnectionPool:
+        inside.set()
+        released.wait(_PARK_TIMEOUT)
+        return ConnectionPool()
+
+    deriving: threading.Thread = threading.Thread(
+        target=redis._shared_response_pool,
+        args=(other.connection_pool, {}, parked),
+    )
+    deriving.start()
+    try:
+        assert inside.wait(_PARK_TIMEOUT)
+        pid: int = os.fork()
+        if pid == 0:  # pragma: no cover - child process, exits via os._exit
+            # A child that hangs dies of the alarm.
+            signal.alarm(int(_PARK_TIMEOUT))
+            status: int = 1
+            try:
+                child: redis.RedisLock = _reuse_lock(connection)
+                mine: client.PubSub = child._get_pubsub(
+                    child._get_response_client(connection)
+                )
+                mine.subscribe(str(random.random()))
+                inherited: bool = any(
+                    mine.connection is parent for parent in parents
+                )
+                status = 3 if inherited else 0
+                if mine.connection_pool is not reply_pool:
+                    status = 4
+            finally:
+                os._exit(status)
+        _waited, wait_status = os.waitpid(pid, 0)
+    finally:
+        released.set()
+        deriving.join(_PARK_TIMEOUT)
+        in_flight.close()
+        lock.release()
+
+    assert os.waitstatus_to_exitcode(wait_status) == 0
+
+
+def test_callers_pool_is_collected_while_another_thread_derives() -> None:
+    """The entry of a collected pool goes while a derivation is under way.
+
+    The entry is removed by a weak reference callback, which runs on
+    whatever thread the collector happens to run on. The table has no
+    lock that callback could wait for.
+    """
+    connection: client.Redis = _caller_client()
+    lock: redis.RedisLock = _reuse_lock(connection)
+    reply_pool: weakref.ReferenceType[typing.Any] = weakref.ref(
+        _reply_pool(lock, connection)
+    )
+    key: int = id(connection.connection_pool)
+    lock.release()
+    other: client.Redis = _caller_client()
+    released: threading.Event = threading.Event()
+    inside: threading.Event = threading.Event()
+
+    def parked() -> ConnectionPool:
+        inside.set()
+        released.wait(_PARK_TIMEOUT)
+        return ConnectionPool()
+
+    deriving: threading.Thread = threading.Thread(
+        target=redis._shared_response_pool,
+        args=(other.connection_pool, {}, parked),
+    )
+    deriving.start()
+    try:
+        assert inside.wait(_PARK_TIMEOUT)
+        del lock, connection
+        for _ in range(3):
+            gc.collect()
+        assert reply_pool() is None
+        assert key not in redis._response_pools
+    finally:
+        released.set()
+        deriving.join(_PARK_TIMEOUT)
+
+
+def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's pool of two connections serves two locks at once.
+
+    On 4.4.2 a reply subscription took a connection of the caller's
+    pool, so two locks that checked or probed at the same moment needed
+    four and a pool this small failed them. The reply pool has no
+    limit of its own, and sharing it between the locks must not bring
+    one in: each lock then needs one connection of the caller's pool
+    at a time, for its commands.
+    """
+    connection: client.Redis = _caller_client(max_connections=2)
+    # The interval is the budget of a check, and the first check of
+    # each lock builds a connection object inside it.
+    held: list[redis.RedisLock] = [
+        _reuse_lock(connection, self_check_interval=_REUSE_BUDGET)
+        for _ in range(2)
+    ]
+    outcomes: list[list[str]] = [
+        _shared._record_self_check_outcomes(monkeypatch, lock) for lock in held
+    ]
+    for lock in held:
+        lock.acquire(timeout=0)
+    try:
+        assert _wait_for(
+            lambda: (
+                all(len(passed) >= 2 for passed in outcomes)
+                or any(lock.lost for lock in held)
+            )
+        )
+        assert [passed[:2] for passed in outcomes] == [['passed'] * 2] * 2
+    finally:
+        for lock in held:
+            lock.release()
+
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=_another_client(connection),
+        thread_sleep_time=0.01,
+    )
+    probers: list[redis.RedisLock] = [
+        redis.RedisLock(
+            channel,
+            connection=connection,
+            thread_sleep_time=0.01,
+            unavailable_timeout=_REUSE_BUDGET,
+        )
+        for _ in range(2)
+    ]
+    seen: list[object] = []
+
+    def probe(prober: redis.RedisLock, barrier: threading.Barrier) -> None:
+        barrier.wait(_PARK_TIMEOUT)
+        try:
+            seen.append([found.holder_id for found in prober.probe()])
+        except Exception as error:  # pragma: no cover - reported below
+            seen.append(error)
+
+    holder.acquire()
+    try:
+        for _ in range(5):
+            together: threading.Barrier = threading.Barrier(2)
+            threads: list[threading.Thread] = [
+                threading.Thread(target=probe, args=(prober, together))
+                for prober in probers
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(_PARK_TIMEOUT)
+    finally:
+        for prober in probers:
+            prober.release()
+        holder.release()
+
+    assert seen == [[holder.holder_id]] * 10
