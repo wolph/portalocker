@@ -78,6 +78,14 @@ Unreleased:
    Probe and self-check replies are read on a client that decodes with
    replacement, so one hostile byte on a response channel no longer
    reaps a healthy holder.
+   A probe counts every reply it cannot parse (no UTF-8, deeply
+   nested, or over the bound) as one exclusive holder named
+   ``legacy-<n>``. 4.4.2 did so for a frame that arrived before the
+   holder's reply, unless it raised ``UnicodeDecodeError`` or
+   ``RecursionError`` out of ``probe``, and a frame that arrives after
+   that reply is counted now as well, because the probe reads on. A
+   probe whose first reply is such a frame does not list the real
+   holder, which 4.4.2 did not either.
    A client that can publish on the server can still get a forged reply
    in ahead of the real one now and then, so the forged-reply checks
    narrow that attack and do not close it.
@@ -154,16 +162,32 @@ Unreleased:
    attempt such as ``acquire(timeout=0)`` raises ``AlreadyLocked`` on a
    free channel where 4.4.2 acquired. An ``acquire`` with a timeout
    retries, takes longer, and ends in ``AlreadyLocked`` when every
-   attempt misses the reply. The time includes building the connection
-   the reply is read on, which the first hold on a client pays, and
-   every hold of a lock that builds its own connection. A reply longer
-   than the frame bound is ignored like any other frame, the lock's own
-   included. The locks on one client read their replies through one
-   extra connection pool, which stays for as long as the client's pool
-   does. A connection in it is open only while a probe, a self-check
-   or the confirm of a fenced grant waits for replies. A lock that
-   builds its own connection has such a pool of its own, until
-   ``release``.
+   attempt misses the reply. The time includes opening the connection
+   the reply is read on, in every wait. The first hold on a client
+   also builds that connection object inside it, and so does a hold
+   after the client's connection arguments changed, a hold that waits
+   next to more waits than the client has seen at once, and every hold
+   of a lock that builds its own connection. A fenced grant or a
+   self-check ignores the lock's own reply when it is longer than the
+   frame bound, like any other frame. The locks on one client read
+   their replies through one extra connection pool, which stays for as
+   long as the client's pool does. That pool has the larger of the
+   client's ``max_connections`` and the default of its class, and the
+   ``timeout`` and ``queue_class`` of a client's
+   ``BlockingConnectionPool``, so reply waits no longer count against
+   the client's own limit. With more reply waits at one moment than
+   that, the waits beyond it fail as on 4.4.2, which failed more of
+   them: at once with ``MaxConnectionsError`` on a pool that raises,
+   and after the client's ``timeout`` on a blocking pool, where
+   ``probe`` raises ``ConnectionError``, ``acquire`` counts a failed
+   attempt, and a self-check reports its lock lost. A connection
+   argument that refers back to the client or its pool, as a streaming
+   credential provider does on redis-py 8, keeps both pools for the
+   life of the process, where 4.4.2 let the client's pool go with the
+   client. A connection in the extra pool is open only while a probe,
+   a self-check or the confirm of a fenced grant waits for replies. A
+   lock that builds its own connection has such a pool of its own,
+   until ``release``.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
