@@ -2125,17 +2125,30 @@ class RedisLock(utils.LockBase['RedisLock']):
         self,
         first_error: Exception | None,
     ) -> Exception | None:
-        """Close the response client, folding failures like the rest."""
+        """Close the response client, folding failures like the rest.
+
+        The pool of the client is deliberately not disconnected. Its
+        only connections are those of reply subscriptions, and each of
+        them is disconnected by the ``close`` of its own subscription,
+        in the ``finally`` of `_collect_lock_holders` and
+        `_await_own_echo`. A connection still in use at this point
+        therefore belongs to a probe in flight on another thread of
+        this lock object. Disconnecting the pool took that connection
+        away under its read: the replies to the ping were lost, and the
+        read raised whatever the connection class raises on a closed
+        socket, out of ``probe`` or ``acquire``. On 4.4.2 the replies
+        were read on a connection of the caller's own pool, which a
+        ``release`` on another thread left alone. Such a probe now
+        finishes on the client it started with and closes its own
+        connection, and the next probe of this lock derives a new
+        client.
+        """
         with self._state_lock:
             response_client: redis.client.Redis | None = self._response_client
             _register_response_client(self, None)
         if response_client is not None:
             try:
                 response_client.close()
-            except Exception as error:
-                first_error = _keep_first_error(first_error, error)
-            try:
-                response_client.connection_pool.disconnect()
             except Exception as error:
                 first_error = _keep_first_error(first_error, error)
         return first_error

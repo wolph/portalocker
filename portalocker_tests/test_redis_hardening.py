@@ -1093,29 +1093,36 @@ def test_response_client_race_keeps_the_first_one(
     lock.release()
 
 
-def test_release_folds_response_client_close_errors() -> None:
-    """A response client that fails to close reports the first error."""
+def test_release_reports_a_response_client_close_error() -> None:
+    """A response client that fails to close reports that error.
+
+    The pool of the client is left alone: its only connections are
+    those of reply subscriptions, which disconnect their own, and one
+    still in use belongs to a probe in flight on another thread.
+    """
     decoding, _raw = _fake_server_pair()
     lock: redis.RedisLock = redis.RedisLock(
         str(random.random()),
         connection=decoding,
     )
     response_client: client.Redis = lock._get_response_client(decoding)
+    disconnects: list[tuple[typing.Any, ...]] = []
 
     def failing_close() -> None:
         raise RuntimeError('close failed')
 
-    def failing_disconnect(*_args: typing.Any, **_kwargs: typing.Any) -> None:
-        raise RuntimeError('disconnect failed')
+    def recording_disconnect(*args: typing.Any, **_kwargs: typing.Any) -> None:
+        disconnects.append(args)
 
     setattr(response_client, 'close', failing_close)  # noqa: B010
     setattr(  # noqa: B010
-        response_client.connection_pool, 'disconnect', failing_disconnect
+        response_client.connection_pool, 'disconnect', recording_disconnect
     )
 
     with pytest.raises(RuntimeError, match='close failed'):
         lock.release()
     assert lock._response_client is None
+    assert disconnects == []
 
 
 class _SlottedRedisLock(redis.RedisLock):
@@ -2520,3 +2527,129 @@ def test_copy_of_an_unhashable_lock_returns_a_working_twin(
         assert twin._get_subscriber_count(decoding) == 1
     finally:
         twin.release()
+
+
+# --- one lock object used by several threads -----------------------------
+
+#: Seconds a parked thread waits for its counterpart before the test
+#: fails. Nothing waits this long when the test passes.
+_PARK_TIMEOUT: float = 10.0
+
+
+class _ReleaseAtThePing:
+    """Releases a lock on a second thread while its probe is in flight.
+
+    Another lock holds the channel. The command connection of the lock
+    under test publishes through `ping`, and the connection of the
+    holder through `reply`. At the first ping `ping` runs ``release``
+    of the lock under test on a second thread, to completion, lets the
+    ping out and returns only after the holder has published its reply.
+    The probing thread is parked in `ping` for all of that, so the
+    order of the three events never depends on timing.
+    """
+
+    def __init__(self) -> None:
+        server: fakeredis.FakeServer = fakeredis.FakeServer()
+        holder_connection: client.Redis = fakeredis.FakeStrictRedis(
+            server=server,
+            decode_responses=True,
+        )
+        connection: client.Redis = fakeredis.FakeStrictRedis(
+            server=server,
+            decode_responses=True,
+        )
+        channel: str = str(random.random())
+        self.holder: redis.RedisLock = redis.RedisLock(
+            channel,
+            connection=holder_connection,
+        )
+        self.lock: redis.RedisLock = redis.RedisLock(
+            channel,
+            connection=connection,
+        )
+        #: Subscribers the reply of the holder reached, per reply.
+        self.receivers: list[int] = []
+        self.release_errors: list[BaseException] = []
+        self._response_channels: list[str] = []
+        self._answered: threading.Event = threading.Event()
+        self._holder_connection: client.Redis = holder_connection
+        self._publish_ping: typing.Callable[..., int] = connection.publish
+        self._publish_reply: typing.Callable[..., int] = (
+            holder_connection.publish
+        )
+        setattr(connection, 'publish', self.ping)  # noqa: B010
+        setattr(holder_connection, 'publish', self.reply)  # noqa: B010
+
+    def _release(self) -> None:
+        try:
+            self.lock.release()
+        except BaseException as error:  # noqa: BLE001 - reported by the test
+            self.release_errors.append(error)
+
+    def ping(self, channel: str, message: str) -> int:
+        """Publish for the lock under test, releasing it at the first ping."""
+        if channel != self.lock.channel or self._response_channels:
+            return self._publish_ping(channel, message)
+        self._response_channels.append(json.loads(message)['response_channel'])
+        releaser: threading.Thread = threading.Thread(target=self._release)
+        releaser.start()
+        releaser.join(_PARK_TIMEOUT)
+        assert not releaser.is_alive()
+        delivered: int = self._publish_ping(channel, message)
+        assert self._answered.wait(_PARK_TIMEOUT)
+        return delivered
+
+    def reply(self, channel: str, message: str) -> int:
+        """Publish for the holder and count who its reply reached."""
+        delivered: int = self._publish_reply(channel, message)
+        if channel in self._response_channels:
+            self.receivers.append(delivered)
+            self._answered.set()
+        return delivered
+
+    def reply_subscribers(self) -> int:
+        """Count who is still subscribed to the response channel."""
+        counts: list[tuple[str, int]] = typing.cast(
+            'list[tuple[str, int]]',
+            self._holder_connection.pubsub_numsub(*self._response_channels),
+        )
+        return sum(count for _channel, count in counts)
+
+
+@pytest.mark.parametrize('operation', ['probe', 'acquire'])
+def test_release_on_another_thread_keeps_a_probe_in_flight_listening(
+    operation: str,
+) -> None:
+    """A probe keeps its reply subscription through a foreign ``release``.
+
+    One lock object, two threads, as on 4.4.2: while the first thread
+    is between the ping and the replies of ``probe`` or ``acquire``, a
+    second thread releases the same lock object. The reply of the
+    holder must still reach the subscription the first thread reads,
+    so ``probe`` reports the holder and ``acquire`` finds the channel
+    taken. What the first thread saw instead was a reply subscription
+    disconnected under its read, which left the reply unread and, with
+    a connection that fails a read on a closed socket, an exception of
+    the connection layer out of ``probe`` or ``acquire``.
+    """
+    scene: _ReleaseAtThePing = _ReleaseAtThePing()
+    scene.holder.acquire()
+    outcome: object
+    try:
+        if operation == 'probe':
+            outcome = [holder.holder_id for holder in scene.lock.probe()]
+        else:
+            outcome = scene.lock.acquire()
+    except exceptions.LockException as error:
+        outcome = error
+    finally:
+        scene.lock.release()
+        scene.holder.release()
+
+    assert scene.release_errors == []
+    assert scene.receivers == [1]
+    assert scene.reply_subscribers() == 0
+    if operation == 'probe':
+        assert outcome == [scene.holder.holder_id]
+    else:
+        assert isinstance(outcome, exceptions.AlreadyLocked)
