@@ -22,13 +22,16 @@ live server answers, against that server too:
 from __future__ import annotations
 
 import _thread
+import contextlib
 import copy
 import copyreg
 import gc
+import itertools
 import json
 import logging
 import os
 import pickle
+import platform
 import random
 import signal
 import threading
@@ -3335,6 +3338,54 @@ def test_lock_with_its_own_connection_has_a_reply_pool_of_its_own() -> None:
     other.release()
 
 
+#: The collections `_collect_until` asks for at most. CPython frees a
+#: reference cycle in the collection that finds it, and three is what
+#: these tests always allowed there. PyPy keeps an object with a
+#: finaliser through the collection that finds it unreachable, together
+#: with everything it refers to, and runs a weak reference callback some
+#: time after the collection that cleared the reference. A caller's
+#: client, its pool, the entry and the reply pool therefore go a few
+#: collections apart there. The reply pool went last, after four to
+#: nine collections where that was measured, and not after the same
+#: number in every run.
+_COLLECTIONS: int = 3 if platform.python_implementation() == 'CPython' else 50
+
+
+def _collect_until(gone: typing.Callable[[], bool]) -> int:
+    """Collect until ``gone`` holds and return the collections that took.
+
+    Stops after `_COLLECTIONS` whatever ``gone`` says, so the caller
+    still asserts what it expects to be gone.
+    """
+    number: int = 0
+    while number < _COLLECTIONS:
+        gc.collect()
+        number += 1
+        if gone():
+            break
+    return number
+
+
+@contextlib.contextmanager
+def _threads_start_untraced() -> typing.Generator[None, None, None]:
+    """Start the threads of the block without the run's trace function.
+
+    The pure Python tracer of coverage keeps the thread object of every
+    thread it traced until the run ends. It is the tracer that measures
+    on PyPy, and the one ``COVERAGE_CORE=pytrace`` asks for on CPython.
+    A worker thread refers to its lock and the lock to the caller's
+    client, so a test that waits for a client to be collected after a
+    hold would wait for the end of the run under that tracer. What a
+    worker thread runs is measured by the other tests.
+    """
+    hook: typing.Any = threading.gettrace()
+    threading.settrace(typing.cast('typing.Any', None))
+    try:
+        yield
+    finally:
+        threading.settrace(hook)
+
+
 def _bare_pool_client(
     pool_class: type[ConnectionPool],
     client_class: type[client.Redis] = client.Redis,
@@ -3379,26 +3430,29 @@ def test_reply_pool_goes_when_the_callers_pool_is_collected(
     """
     connection: client.Redis = build()
     lock: redis.RedisLock = _reuse_lock(connection)
-    if hold:
-        lock.acquire(timeout=0)
-        lock.probe()
-    caller: weakref.ReferenceType[client.Redis] = weakref.ref(connection)
-    caller_pool: weakref.ReferenceType[ConnectionPool] = weakref.ref(
-        connection.connection_pool
-    )
-    reply_pool: weakref.ReferenceType[typing.Any] = weakref.ref(
-        _reply_pool(lock, connection)
-    )
-    assert _shared_entry(connection) is not None
-    key: int = id(connection.connection_pool)
-    lock.release()
+    with _threads_start_untraced():
+        if hold:
+            lock.acquire(timeout=0)
+            lock.probe()
+        caller: weakref.ReferenceType[client.Redis] = weakref.ref(connection)
+        caller_pool: weakref.ReferenceType[ConnectionPool] = weakref.ref(
+            connection.connection_pool
+        )
+        reply_pool: weakref.ReferenceType[typing.Any] = weakref.ref(
+            _reply_pool(lock, connection)
+        )
+        assert _shared_entry(connection) is not None
+        key: int = id(connection.connection_pool)
+        lock.release()
     assert reply_pool() is not None
 
     del lock, connection
     # A pool of redis-py sits in a reference cycle, so only the cyclic
-    # collector frees it. More than one pass for PyPy, see above.
-    for _ in range(3):
-        gc.collect()
+    # collector frees it. The reply pool is the last to go: the entry
+    # holds it until the weak reference callback has run.
+    _collect_until(
+        lambda: reply_pool() is None and key not in redis._response_pools
+    )
 
     assert caller() is None
     assert caller_pool() is None
@@ -3446,13 +3500,101 @@ def test_reply_pool_is_reused_whatever_a_value_says_of_itself(
     assert _shared_reply_pool(connection) is pools[0]
 
 
+class _Encoding(str):
+    """The name of an encoding that is an object of its own.
+
+    Two instances of one value are equal and still two objects on every
+    interpreter. Two ``str`` of one value are not: on PyPy ``is``
+    compares an exact ``str``, ``int`` or ``float`` by value.
+    """
+
+    __slots__ = ()
+
+
 class _FreshKwargsRedis(client.Redis):
-    """A client whose connection arguments are new objects at every call."""
+    """A client whose connection arguments are new objects at every call.
+
+    The encoding is replaced by an equal one that is another object.
+    """
+
+    def _fresh_encoding(self) -> str:
+        return _Encoding('utf-8')
 
     def get_connection_kwargs(self) -> dict[str, typing.Any]:
         kwargs: dict[str, typing.Any] = dict(super().get_connection_kwargs())
-        kwargs['encoding'] = str(b'utf-8', 'ascii')
+        kwargs['encoding'] = self._fresh_encoding()
         return kwargs
+
+
+class _RebuiltStrKwargsRedis(_FreshKwargsRedis):
+    """A client whose encoding is an equal ``str`` built again every call."""
+
+    def _fresh_encoding(self) -> str:
+        return str(b'utf-8', 'ascii')
+
+
+#: Numbers the encodings `_OtherValueKwargsRedis` hands out.
+_OTHER_VALUES: typing.Iterator[int] = itertools.count()
+
+
+class _OtherValueKwargsRedis(_FreshKwargsRedis):
+    """A client whose encoding has another value at every call.
+
+    No such encoding exists. Nothing connects with it.
+    """
+
+    def _fresh_encoding(self) -> str:
+        return f'spam-{next(_OTHER_VALUES)}'
+
+
+#: Whether a ``str`` built a second time is another object. It is on
+#: CPython. On PyPy ``is`` compares an exact ``str`` by value, so there
+#: an argument replaced by an equal ``str`` is replaced by nothing a
+#: program can tell from the one before.
+_REBUILT_STR_IS_ANOTHER_OBJECT: bool = str(b'utf-8', 'ascii') is not str(
+    b'utf-8', 'ascii'
+)
+
+
+@pytest.mark.parametrize(
+    ('client_class', 'values', 'replaced'),
+    [
+        (_OtherValueKwargsRedis, 3, True),
+        (_FreshKwargsRedis, 1, True),
+        (_RebuiltStrKwargsRedis, 1, _REBUILT_STR_IS_ANOTHER_OBJECT),
+    ],
+    ids=['other-value', 'equal-object', 'equal-str'],
+)
+def test_reply_pool_is_replaced_when_an_argument_is_another_object(
+    client_class: type[client.Redis],
+    values: int,
+    replaced: bool,
+) -> None:
+    """The reply pool is replaced exactly when an argument is another object.
+
+    Another value is another object on every interpreter, and so is an
+    equal instance of a class of the caller's. An equal ``str`` built
+    again is another object on CPython and replaces the pool there. On
+    PyPy ``is`` calls the two the same, and the pool derived from the
+    earlier one is kept. That pool was given a value that nothing tells
+    from the new one, so it connects the same way.
+    """
+    connection: client.Redis = _bare_pool_client(ConnectionPool, client_class)
+    pools: list[typing.Any] = []
+    for _ in range(3):
+        lock: redis.RedisLock = _reuse_lock(connection)
+        response_client: client.Redis = lock._get_response_client(connection)
+        assert response_client is not connection
+        pools.append(response_client.connection_pool)
+        lock.release()
+
+    assert len({id(pool) for pool in pools}) == (3 if replaced else 1)
+    encodings: list[str] = [
+        pool.connection_kwargs['encoding'] for pool in pools
+    ]
+    assert len(set(encodings)) == values
+    assert values == 3 or set(encodings) == {'utf-8'}
+    assert _shared_reply_pool(connection) is pools[2]
 
 
 @pytest.mark.parametrize(
@@ -3995,8 +4137,9 @@ def test_callers_pool_is_collected_while_another_thread_derives() -> None:
     try:
         assert inside.wait(_PARK_TIMEOUT)
         del lock, connection
-        for _ in range(3):
-            gc.collect()
+        _collect_until(
+            lambda: reply_pool() is None and key not in redis._response_pools
+        )
         assert reply_pool() is None
         assert key not in redis._response_pools
     finally:
