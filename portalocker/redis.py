@@ -120,6 +120,7 @@ import logging
 import os
 import random
 import re
+import sys
 import threading
 import time
 import typing
@@ -530,8 +531,8 @@ class _SharedResponsePool(typing.NamedTuple):
     #: The caller's pool, weakly, so that an entry found under a reused
     #: identity is never taken for the entry of the pool that has it now.
     owner: weakref.ReferenceType[redis.connection.ConnectionPool]
-    #: The connection arguments and the limits of the caller's pool at
-    #: derivation (see `_POOL_LIMITS`).
+    #: The connection arguments of the caller's pool at derivation, and
+    #: the limits of a pool that waits (see `_caller_pool_limits`).
     kwargs: dict[str, typing.Any]
     #: The pool the reply subscriptions take their connections from.
     pool: redis.connection.ConnectionPool
@@ -553,8 +554,8 @@ class _SharedResponsePool(typing.NamedTuple):
 #: callback `_forget_response_pool` removes it once that pool has been
 #: collected, which on PyPy is a few collections after the pool became
 #: unreachable. An entry holds the caller's pool weakly, and strongly
-#: the caller's connection arguments, the limits of its pool and the
-#: reply pool built from them. With the arguments redis-py and
+#: the caller's connection arguments, the limits of a pool that waits
+#: and the reply pool built from them. With the arguments redis-py and
 #: fakeredis give a client by themselves, none of these refers back to
 #: the caller's pool or client. A connection argument that does keeps
 #: the caller's pool alive through the entry, so the callback never
@@ -613,16 +614,18 @@ def _serves_caller_pool(
     for as long as it is the same object. redis-py changes the arguments
     of a live pool itself (a new retry policy, a new address during
     maintenance), and a reply pool derived before such a change would
-    connect with the old ones. The limits of the caller's pool are
-    compared with them, in the same way, so a reply pool derived before
-    the caller assigned its pool another limit or another wait does not
-    go on serving that pool with the old one.
+    connect with the old ones. The limits of a caller's pool that waits
+    are compared with them, in the same way, so a reply pool derived
+    before the caller assigned its pool another limit or another wait
+    does not go on serving that pool with the old one. A pool that
+    raises at its limit has no limit among them, so nothing the caller
+    assigns to one replaces its reply pool.
 
     Args:
         entry: The entry found under the identity of ``owner``.
         owner: The caller's pool.
-        kwargs: The connection arguments and the limits of ``owner`` as
-            they are now.
+        kwargs: The connection arguments of ``owner`` as they are now,
+            with the limits `_caller_pool_limits` returns for it.
 
     Returns:
         True when ``entry`` was derived from this very pool with these
@@ -637,33 +640,58 @@ def _serves_caller_pool(
     )
 
 
-#: The arguments of a redis-py pool that size it: how many connections
-#: it has, how long a pool that waits for a connection does so, and the
-#: queue it waits on. A pool keeps each as an attribute of the same
-#: name. ``get_connection_kwargs`` holds the arguments of the
-#: connections only, so a reply pool built from those alone has what
-#: its class gives a pool whose caller named none of the three.
+#: The arguments that size a redis-py pool that waits at its limit: how
+#: many connections it has, how long it waits for one, and the queue it
+#: waits on. Such a pool keeps each as an attribute of the same name.
+#: ``get_connection_kwargs`` holds the arguments of the connections
+#: only, so a reply pool built from those alone has what its class
+#: gives a pool whose caller named none of the three.
 _POOL_LIMITS: tuple[str, ...] = ('max_connections', 'timeout', 'queue_class')
 
-#: Stands for a limit a pool has no attribute for.
-_NO_LIMIT: typing.Any = object()
+
+def _waits_at_its_limit(pool: redis.connection.ConnectionPool) -> bool:
+    """Report whether ``pool`` waits for a connection when it has none left.
+
+    A pool of redis-py either raises at its limit or waits there, and
+    the one class of redis-py that waits is ``BlockingConnectionPool``.
+    A pool is told apart by its class and by nothing read from it: an
+    instance of ``BlockingConnectionPool`` or of a class derived from
+    it waits, and every other pool raises.
+
+    A pool whose class is taken for the wrong kind still gets a reply
+    pool of its own. A class that waits without deriving from
+    ``BlockingConnectionPool`` gets what a pool that raises gets: a
+    reply pool built from the connection arguments alone, with its
+    ``max_connections`` attribute raised afterwards. A class derived
+    from ``BlockingConnectionPool`` that raises gets what a pool that
+    waits gets: the limits of the caller's pool.
+    """
+    return isinstance(pool, redis.connection.BlockingConnectionPool)
 
 
 def _caller_pool_limits(
     pool: redis.connection.ConnectionPool,
 ) -> dict[str, typing.Any]:
-    """Return the limits ``pool`` has, by the name of their argument."""
-    return {
-        name: getattr(pool, name)
-        for name in _POOL_LIMITS
-        if hasattr(pool, name)
-    }
+    """Return the limits of a caller's pool that waits, by argument name.
+
+    A pool that raises at its limit has none of the three read, because
+    its reply pool is built without them (see `_derive_response_pool`).
+    A limit of a pool that waits is left out when it cannot be read,
+    whether the pool has no such attribute or reading it raises, and a
+    limit left out is left to the class.
+    """
+    limits: dict[str, typing.Any] = {}
+    if _waits_at_its_limit(pool):
+        for name in _POOL_LIMITS:
+            with contextlib.suppress(Exception):
+                limits[name] = getattr(pool, name)
+    return limits
 
 
 def _takes_callers_limit(
     name: str, value: typing.Any, own: typing.Any
 ) -> bool:
-    """Report whether a reply pool is to be built with a caller's limit.
+    """Report whether a reply pool that waits is built with a caller's limit.
 
     The reply pool never has fewer connections than its class gives a
     pool by itself, because that is what every reply pool had before
@@ -675,16 +703,15 @@ def _takes_callers_limit(
     Args:
         name: The limit, one of `_POOL_LIMITS`.
         value: What the caller's pool has for it.
-        own: What the reply pool has for it when built without, or
-            `_NO_LIMIT` when its class has no such limit.
+        own: What the reply pool has for it when built without.
 
     Returns:
         True when the reply pool has to be built again with ``value``.
     """
-    if own is _NO_LIMIT or value is own:
+    if value is own:
         return False
     if name == 'max_connections':
-        return isinstance(value, int) and isinstance(own, int) and value > own
+        return isinstance(value, int) and value > own
     if name == 'timeout':
         return value is None or isinstance(value, (int, float))
     return callable(value)
@@ -694,33 +721,55 @@ def _derive_response_pool(
     build: typing.Callable[..., redis.connection.ConnectionPool],
     limits: dict[str, typing.Any],
 ) -> redis.connection.ConnectionPool:
-    """Build a reply pool that serves what the caller's pool was sized for.
+    """Build the reply pool of a caller's pool.
 
-    On 4.4.2 the replies were read on the caller's own pool, so as many
-    reply waits were open at the same moment as that pool had
-    connections. A reply pool built from the connection arguments alone
-    has the limits of its class instead, and the locks on one caller's
-    pool share it: a caller that sized its pool beyond that limit had
-    the waits beyond it raise out of ``probe`` and ``acquire``, lose
-    held locks at their self-check, or block for the wait of the class.
+    The pool is built from the caller's connection arguments alone, and
+    what happens next depends on what its class does at its limit (see
+    `_waits_at_its_limit`).
 
-    The pool is first built without any limit, which is the only way to
-    learn what its class gives by itself, a number that differs between
-    releases of redis-py. It is built a second time only when the
-    caller's pool has more connections than that, another wait or
-    another queue class (see `_takes_callers_limit`).
+    A pool that raises at its limit gets a reply pool without one. The
+    locks on one caller's pool share the reply pool, and the confirm of
+    a fenced grant holds one of its connections while it waits. On
+    4.4.2 a fenced ``acquire`` of a free channel read no reply at all,
+    so with any limit on the reply pool, more such acquires at one
+    moment than the limit raise out of ``acquire`` where 4.4.2 acquired
+    them all. No limit read from the caller's pool can be the right one
+    for that, because the caller sized its pool for its own commands.
+    redis-py compares ``max_connections`` with the number of
+    connections a pool has built every time it builds one, and reads
+    the attribute at that moment. So the attribute of the reply pool is
+    set to ``sys.maxsize`` once the pool is built: the most items a
+    Python container can hold, which no count of connections reaches.
+    The value is not one of redis-py's, whose own default differs
+    between its releases, and it is not handed to the constructor,
+    because a pool class of the caller's may take its limit under
+    another name and pass ``max_connections`` on itself.
 
-    A pool class that cannot be built with the limits asked for keeps
-    the pool of the first build, with the limits of its class for all
-    three. That is a class whose constructor raises for one of them,
-    and one that takes it for an argument of its connections, whose
-    first connection would then be handed it. Either way the lock still
-    reads its replies on a pool of its own.
+    A pool that waits at its limit fills a queue of that length when it
+    is built, so it cannot be built without a limit. Its reply pool
+    serves what the caller's pool was sized for instead. On 4.4.2 the
+    replies were read on the caller's own pool, so as many reply waits
+    were open at the same moment as that pool had connections, and a
+    wait beyond them lasted as long as the caller's pool waits. The
+    first build shows what the class gives by itself, a number that
+    differs between releases of redis-py, and the pool is built a
+    second time only when the caller's pool has more connections than
+    that, another wait or another queue class (see
+    `_takes_callers_limit`).
+
+    Whatever goes wrong after the first build keeps the pool of the
+    first build, with what its class gives by itself. That is an
+    attribute that cannot be assigned or read, a constructor that
+    raises for a limit, and a constructor that takes a limit for an
+    argument of its connections, whose first connection would then be
+    handed it. Either way the lock still reads its replies on a pool of
+    its own.
 
     Args:
         build: Builds a reply pool of the caller's pool class from the
             caller's connection arguments, and takes limits by keyword.
-        limits: The limits of the caller's pool, see `_POOL_LIMITS`.
+        limits: The limits of a caller's pool that waits, see
+            `_caller_pool_limits`.
 
     Returns:
         The reply pool.
@@ -730,18 +779,21 @@ def _derive_response_pool(
             that rejects the arguments of the clone.
     """
     pool: redis.connection.ConnectionPool = build()
-    wanted: dict[str, typing.Any] = {
-        name: value
-        for name, value in limits.items()
-        if _takes_callers_limit(name, value, getattr(pool, name, _NO_LIMIT))
-    }
-    if not wanted:
-        return pool
     try:
+        if not _waits_at_its_limit(pool):
+            pool.max_connections = sys.maxsize
+            return pool
+        wanted: dict[str, typing.Any] = {
+            name: value
+            for name, value in limits.items()
+            if _takes_callers_limit(name, value, getattr(pool, name))
+        }
+        if not wanted:
+            return pool
         sized: redis.connection.ConnectionPool = build(**wanted)
-    except (TypeError, AttributeError, ValueError):
-        return pool
-    if any(name in getattr(sized, 'connection_kwargs', ()) for name in wanted):
+        if any(name in sized.connection_kwargs for name in wanted):
+            return pool
+    except Exception:  # noqa: BLE001 - any failure keeps the first build
         return pool
     return sized
 
@@ -763,8 +815,9 @@ def _shared_response_pool(
 
     Args:
         owner: The caller's pool.
-        kwargs: The connection arguments and the limits of ``owner``,
-            used to tell whether an existing entry still serves it.
+        kwargs: The connection arguments of ``owner`` with the limits
+            `_caller_pool_limits` returns for it, used to tell whether
+            an existing entry still serves it.
         derive: Builds a reply pool for ``owner``.
 
     Returns:
@@ -910,8 +963,8 @@ def _optional_redis_errors(name: str) -> tuple[type[BaseException], ...]:
 #:   exhausted by the application itself; a tight retry loop does not
 #:   free the connections the application holds, and the subscription
 #:   would need one for the whole hold anyway. (The built-in derivation
-#:   builds a fresh, effectively unbounded pool, so from there this
-#:   cannot fire at all.)
+#:   builds a fresh pool for every subscription and takes one
+#:   connection from it, so from there this cannot fire at all.)
 #: - ``ExternalAuthProviderError`` (redis-py 8+): the credential
 #:   provider machinery failed, which is configuration, not weather.
 #:
@@ -2370,11 +2423,16 @@ class RedisLock(utils.LockBase['RedisLock']):
         caller's pool that takes no weak reference, get a reply pool of
         their own that goes with the client.
 
-        A reply pool has the wait and the queue class of the caller's
-        pool, and as many connections as the larger of two limits: the
-        caller's, and the one its class gives a pool by itself. So a
-        caller's pool serves the reply waits it was sized for, as it
-        did when 4.4.2 read the replies on that pool itself (see
+        What a reply pool serves depends on what the caller's pool does
+        at its limit. For a pool that raises there, a ``ConnectionPool``
+        that is no ``BlockingConnectionPool``, the reply pool has no
+        limit, so no reply wait raises because of the others that are
+        open at that moment. For a pool that waits there, the reply
+        pool has the wait and the queue class of the caller's pool, and
+        as many connections as the larger of two limits: the caller's,
+        and the one its class gives a pool by itself. So such a pool
+        serves the reply waits it was sized for, as it did when 4.4.2
+        read the replies on that pool itself (see
         `_derive_response_pool`).
 
         A pool the derivation cannot clone (an exotic pool class, a
