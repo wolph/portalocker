@@ -982,7 +982,7 @@ def test_response_client_decodes_with_replacement(
     assert kwargs.get('decode_responses') is True
     assert lock._get_response_client(connection) is response_client
     lock.release()
-    assert lock._response_client is None
+    assert redis._registered_response_client(lock) is None
 
 
 def test_response_client_falls_back_to_the_command_connection() -> None:
@@ -1080,8 +1080,10 @@ def test_response_client_race_keeps_the_first_one(
     ) -> None:
         original_init(self, *args, **kwargs)
         # Simulate the other thread winning while this clone was built.
-        if lock._response_client is None:
-            lock._response_client = typing.cast('client.Redis', first)
+        if redis._registered_response_client(lock) is None:
+            redis._register_response_client(
+                lock, typing.cast('client.Redis', first)
+            )
 
     winner: client.Redis = fakeredis.FakeStrictRedis(
         server=fakeredis.FakeServer(), decode_responses=True
@@ -1121,7 +1123,7 @@ def test_release_reports_a_response_client_close_error() -> None:
 
     with pytest.raises(RuntimeError, match='close failed'):
         lock.release()
-    assert lock._response_client is None
+    assert redis._registered_response_client(lock) is None
     assert disconnects == []
 
 
@@ -1710,18 +1712,18 @@ def test_dict_state_subclass_pickles_next_to_a_live_response_client(
         else:
             holders: list[redis.RedisLockHolder] = lock.probe(timeout=1)
             assert [h.holder_id for h in holders] == [holder.holder_id]
-        assert lock._response_client is not None
+        assert redis._registered_response_client(lock) is not None
 
         # The payload is this test's own lock, pickled one line earlier.
         payload: bytes = pickle.dumps(lock, protocol)
         twin: _ReleasedDictStateRedisLock = pickle.loads(payload)  # noqa: S301
 
         assert b'_response_client' not in payload
-        assert twin._response_client is None
+        assert redis._registered_response_client(twin) is None
         # The state travelled as the subclass wrote it, as on 4.4.2.
         assert twin.holder_id == lock.holder_id
         assert twin.channel == lock.channel
-        assert lock._response_client is not None
+        assert redis._registered_response_client(lock) is not None
         if held:
             assert not lock.lost
             lock.ensure_held()
@@ -1749,12 +1751,12 @@ def test_idle_dict_state_subclass_deep_copies_after_a_probe() -> None:
     holder.acquire()
     try:
         lock.probe(timeout=1)
-        assert lock._response_client is not None
+        assert redis._registered_response_client(lock) is not None
 
         twin: _ReleasedDictStateRedisLock = copy.deepcopy(lock)
 
-        assert twin._response_client is None
-        assert lock._response_client is not None
+        assert redis._registered_response_client(twin) is None
+        assert redis._registered_response_client(lock) is not None
     finally:
         lock.release()
         holder.release()
@@ -2053,14 +2055,14 @@ def test_response_client_is_kept_off_the_instance() -> None:
 
     response_client: client.Redis = lock._get_response_client(decoding)
 
-    assert lock._response_client is response_client
+    assert redis._registered_response_client(lock) is response_client
     assert '_response_client' not in vars(lock)
     assert redis._response_clients[id(lock)][1] is response_client
-    assert copy.copy(lock)._response_client is None
-    assert copy.deepcopy(lock)._response_client is None
+    assert redis._registered_response_client(copy.copy(lock)) is None
+    assert redis._registered_response_client(copy.deepcopy(lock)) is None
     lock.release()
     assert id(lock) not in redis._response_clients
-    assert lock._response_client is None
+    assert redis._registered_response_client(lock) is None
 
 
 def test_response_client_entry_of_another_lock_is_not_used() -> None:
@@ -2071,7 +2073,7 @@ def test_response_client_entry_of_another_lock_is_not_used() -> None:
     stale: weakref.ReferenceType[redis.RedisLock] = weakref.ref(other)
     redis._response_clients[id(lock)] = (stale, decoding)
     try:
-        assert lock._response_client is None
+        assert redis._registered_response_client(lock) is None
         # The callback of a different entry leaves this one alone.
         redis._forget_response_client(id(lock), weakref.ref(lock))
         assert redis._response_clients[id(lock)][0] is stale
@@ -2323,11 +2325,13 @@ def test_setattr_dict_subclass_pickles_next_to_a_live_response_client(
         twin: _SetattrDictStateRedisLock = pickle.loads(payload)  # noqa: S301
 
         assert '_response_client' not in vars(lock)
-        assert lock._response_client is not None
-        assert twin._response_client is None
+        assert redis._registered_response_client(lock) is not None
+        assert redis._registered_response_client(twin) is None
         assert twin.holder_id == lock.holder_id
         if state == 'probed':
-            assert copy.deepcopy(lock)._response_client is None
+            assert (
+                redis._registered_response_client(copy.deepcopy(lock)) is None
+            )
     finally:
         lock.release()
         holder.release()
@@ -2361,12 +2365,14 @@ def test_response_client_never_passes_through_a_subclass_setattr() -> None:
         assert '_response_client' not in vars(lock)
 
         lock.probe(timeout=1)
-        response_client: client.Redis | None = lock._response_client
+        response_client: client.Redis | None = (
+            redis._registered_response_client(lock)
+        )
         assert response_client is not None
         lock.probe(timeout=1)
-        assert lock._response_client is response_client
+        assert redis._registered_response_client(lock) is response_client
         assert redis._response_clients[id(lock)][1] is response_client
-        assert copy.copy(lock)._response_client is None
+        assert redis._registered_response_client(copy.copy(lock)) is None
 
         close: typing.Callable[[], None] = response_client.close
 
@@ -2384,6 +2390,265 @@ def test_response_client_never_passes_through_a_subclass_setattr() -> None:
     finally:
         lock.release()
         holder.release()
+
+
+# --- the name `_response_client` belongs to the subclass -------------------
+
+
+class _OwnObject:
+    """What a subclass keeps under the name ``_response_client``.
+
+    It is no Redis client. It has no attributes and records every name
+    it is asked for, so a library that reads it as its reply client
+    shows up in `asked`.
+    """
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def __getattr__(self, name: str) -> typing.Any:
+        if not name.startswith('__'):
+            self.asked.append(name)
+        raise AttributeError(name)
+
+
+#: What `_own_name` returns for a lock that has nothing under the name.
+_ABSENT: typing.Final[object] = object()
+
+
+def _own_name(lock: redis.RedisLock) -> typing.Any:
+    """Return what ``lock`` reads under the name, or `_ABSENT`."""
+    return getattr(lock, '_response_client', _ABSENT)
+
+
+class _EmptySlotRedisLock(redis.RedisLock):
+    """A slot of that name, which the class never fills."""
+
+    __slots__ = ('_response_client',)
+
+
+class _NonePropertyRedisLock(redis.RedisLock):
+    """A property of that name that reads `None`."""
+
+    @property
+    def _response_client(self) -> None:
+        return None
+
+
+class _OwnPropertyRedisLock(redis.RedisLock):
+    """A property of that name over an object of the class's own."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.mine: _OwnObject = _OwnObject()
+
+    @property
+    def _response_client(self) -> _OwnObject:
+        return self.mine
+
+
+class _NoneClassAttributeRedisLock(redis.RedisLock):
+    """A class attribute of that name that is `None`."""
+
+    _response_client: None = None
+
+
+class _OwnClassAttributeRedisLock(redis.RedisLock):
+    """A class attribute of that name holding an object of the class."""
+
+    mine: typing.ClassVar[_OwnObject] = _OwnObject()
+    _response_client: typing.ClassVar[_OwnObject] = mine
+
+
+class _AssignedAfterRedisLock(redis.RedisLock):
+    """Assigns the name once the base constructor is done."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.mine: _OwnObject = _OwnObject()
+        self._response_client: _OwnObject = self.mine
+
+
+class _AssignedBeforeRedisLock(redis.RedisLock):
+    """Assigns the name before the base constructor runs."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        self.mine: _OwnObject = _OwnObject()
+        self._response_client: _OwnObject = self.mine
+        super().__init__(*args, **kwargs)
+
+
+class _InstanceDictionaryRedisLock(redis.RedisLock):
+    """Puts the name in the instance dictionary without an assignment."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.mine: _OwnObject = _OwnObject()
+        vars(self)['_response_client'] = self.mine
+
+
+class _SetattrAssignedRedisLock(redis.RedisLock):
+    """Assigns the name through a ``__setattr__`` that fills ``__dict__``."""
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.mine: _OwnObject = _OwnObject()
+        self._response_client: _OwnObject = self.mine
+
+    def __setattr__(self, name: str, value: typing.Any) -> None:
+        vars(self)[name] = value
+
+
+@pytest.mark.parametrize(
+    ('lock_class', 'reads', 'in_instance_dictionary'),
+    [
+        (_EmptySlotRedisLock, 'nothing', False),
+        (_NonePropertyRedisLock, 'none', False),
+        (_OwnPropertyRedisLock, 'own', False),
+        (_NoneClassAttributeRedisLock, 'none', False),
+        (_OwnClassAttributeRedisLock, 'own', False),
+        (_AssignedAfterRedisLock, 'own', True),
+        (_AssignedBeforeRedisLock, 'own', True),
+        (_InstanceDictionaryRedisLock, 'own', True),
+        (_SetattrAssignedRedisLock, 'own', True),
+    ],
+    ids=[
+        'empty-slot',
+        'none-property',
+        'own-property',
+        'none-class-attribute',
+        'own-class-attribute',
+        'assigned-after-init',
+        'assigned-before-init',
+        'instance-dictionary',
+        'setattr-into-dict',
+    ],
+)
+def test_response_client_name_belongs_to_the_subclass(
+    lock_class: type[redis.RedisLock],
+    reads: str,
+    in_instance_dictionary: bool,
+) -> None:
+    """A subclass may use the name ``_response_client`` for its own ends.
+
+    4.4.2 has no attribute of that name, so a class written against it
+    is free to keep something of its own there. The library reads its
+    reply client from the registry only: the lock probes, checks itself
+    and releases like the base class, on one reply client that
+    `release` closes, and what the class keeps under the name is never
+    read, called, replaced or closed.
+    """
+    first, second = _decoding_clients(2)
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=first,
+        thread_sleep_time=0.01,
+        interrupt_on_lost=False,
+    )
+    _OwnClassAttributeRedisLock.mine.asked.clear()
+    lock: redis.RedisLock = lock_class(
+        channel,
+        connection=second,
+        thread_sleep_time=0.01,
+        unavailable_timeout=0.5,
+        self_check_interval=0.1,
+        interrupt_on_lost=False,
+    )
+    mine: _OwnObject | None = getattr(lock, 'mine', None)
+    expected: typing.Any = {'nothing': _ABSENT, 'none': None, 'own': mine}[
+        reads
+    ]
+    closed: list[client.Redis] = []
+    holder.acquire()
+    try:
+        assert _own_name(lock) is expected
+        assert ('_response_client' in vars(lock)) is in_instance_dictionary
+        assert redis._registered_response_client(lock) is None
+
+        # Idle: every probe reads on the same reply client of the library.
+        assert [found.holder_id for found in lock.probe(timeout=1)] == [
+            holder.holder_id
+        ]
+        response_client: client.Redis | None = (
+            redis._registered_response_client(lock)
+        )
+        assert isinstance(response_client, client.Redis)
+        lock.probe(timeout=1)
+        assert redis._registered_response_client(lock) is response_client
+        assert redis._registered_response_client(copy.copy(lock)) is None
+        assert _own_name(lock) is expected
+
+        close: typing.Callable[[], None] = response_client.close
+
+        def recording_close() -> None:
+            closed.append(response_client)
+            close()
+
+        setattr(response_client, 'close', recording_close)  # noqa: B010
+        lock.release()
+
+        assert closed == [response_client]
+        assert redis._registered_response_client(lock) is None
+        assert _own_name(lock) is expected
+
+        # Held: a self-check passes on a reply client of the library.
+        holder.release()
+        lock.acquire(timeout=1)
+        deadline: float = lock._next_self_check
+        assert _wait_for(lambda: lock._next_self_check > deadline or lock.lost)
+        assert not lock.lost
+        assert isinstance(
+            redis._registered_response_client(lock), client.Redis
+        )
+        assert _own_name(lock) is expected
+        lock.release()
+
+        assert redis._registered_response_client(lock) is None
+        assert _own_name(lock) is expected
+        assert ('_response_client' in vars(lock)) is in_instance_dictionary
+        assert mine is None or mine.asked == []
+    finally:
+        lock.release()
+        holder.release()
+
+
+def test_base_class_does_not_define_the_response_client_name() -> None:
+    """The name can be assigned, read and deleted as on 4.4.2.
+
+    An assignment lands in the instance dictionary and stays what the
+    caller put there, a deletion removes it, and neither reaches the
+    reply client the library keeps for the lock.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+    mine: _OwnObject = _OwnObject()
+    try:
+        assert not hasattr(redis.RedisLock, '_response_client')
+        assert _own_name(lock) is _ABSENT
+
+        setattr(lock, '_response_client', mine)  # noqa: B010
+        assert vars(lock)['_response_client'] is mine
+        assert redis._registered_response_client(lock) is None
+
+        response_client: client.Redis = lock._get_response_client(decoding)
+        assert response_client is not decoding
+        assert redis._registered_response_client(lock) is response_client
+        assert _own_name(lock) is mine
+
+        delattr(lock, '_response_client')  # noqa: B043
+        assert _own_name(lock) is _ABSENT
+        assert redis._registered_response_client(lock) is response_client
+
+        lock.release()
+        assert _own_name(lock) is _ABSENT
+        assert redis._registered_response_client(lock) is None
+        assert mine.asked == []
+    finally:
+        lock.release()
 
 
 class _SlotStateOnlyRedisLock(redis.RedisLock):

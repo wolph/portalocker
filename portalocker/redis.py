@@ -411,7 +411,13 @@ def _default_reduce_path_only(function: _CopyHook) -> _CopyHook:
 #: `_registered_response_client`. The library stores and clears an
 #: entry with `_register_response_client` and never by assigning to the
 #: lock, because an assignment runs a subclass's ``__setattr__``, which
-#: may put the value in the instance dictionary after all. Every read,
+#: may put the value in the instance dictionary after all. It reads an
+#: entry with `_registered_response_client` and never through an
+#: attribute of the lock, because `RedisLock` defines no attribute for
+#: the client: 4.4.2 had none, and a subclass that keeps something of
+#: its own under the name ``_response_client`` (in a slot, a property,
+#: a class attribute or the instance dictionary) must find it untouched
+#: and must not have it taken for the library's client. Every read,
 #: write and removal is one dictionary operation on the lock's own key,
 #: so the registry needs no lock of its own (which a forked child would
 #: have to reinitialise). Deriving and closing one lock's client is
@@ -1220,8 +1226,8 @@ class RedisLock(utils.LockBase['RedisLock']):
     # subclass restoring a saved instance dictionary in `__setstate__`,
     # as it could in 4.4.2) reads the idle value instead of raising
     # `AttributeError` on the worker thread or in `release`. The private
-    # response client is newer than 4.4.2 as well and is kept out of the
-    # instance dictionary altogether, see `_response_client`.
+    # response client is newer than 4.4.2 as well and is no attribute of
+    # the lock at all, see `_response_clients`.
     #: The nonce the liveness check in flight is waiting for, or `None`.
     #: See `_await_own_echo`.
     _expected_ping_nonce: str | None = None
@@ -2037,31 +2043,6 @@ class RedisLock(utils.LockBase['RedisLock']):
             ) from error
         return redis.client.Redis(connection_pool=subscription_pool)
 
-    @property
-    def _response_client(self) -> redis.client.Redis | None:
-        """The private client probe and self-check replies are read on.
-
-        `None` until `_get_response_client` derives it, and again after
-        `release` closed it. The client is kept in `_response_clients`
-        under this lock's identity and never in the instance dictionary,
-        so a saved or copied state does not carry it. An entry counts
-        only while its weak reference still names this very lock.
-
-        The methods of this class store and clear the client with
-        `_register_response_client` and never assign to this property:
-        an assignment goes through ``__setattr__``, and a subclass that
-        overrides it to fill the instance dictionary would put the
-        client there.
-        """
-        return _registered_response_client(self)
-
-    @_response_client.setter
-    def _response_client(
-        self,
-        response_client: redis.client.Redis | None,
-    ) -> None:
-        _register_response_client(self, response_client)
-
     def _get_response_client(
         self,
         connection: redis.client.Redis,
@@ -2081,6 +2062,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         non-record by the parser. The client is built once per lock,
         shared by every probe and self-check, and closed by `release`.
 
+        The client is kept in `_response_clients` under this lock's
+        identity, and is read back with `_registered_response_client`
+        and stored with `_register_response_client`. The lock has no
+        attribute for it, as 4.4.2 had none, so the name
+        ``_response_client`` stays free for a subclass to use.
+
         A pool the derivation cannot clone (an exotic pool class, a
         cluster-style client without a pool) falls back to the command
         connection itself, which is what portalocker 4.4.2 read replies
@@ -2094,8 +2081,11 @@ class RedisLock(utils.LockBase['RedisLock']):
             could be derived.
         """
         with self._state_lock:
-            if self._response_client is not None:
-                return self._response_client
+            registered: redis.client.Redis | None = (
+                _registered_response_client(self)
+            )
+            if registered is not None:
+                return registered
         try:
             pool: redis.connection.ConnectionPool = connection.connection_pool
             response_kwargs: dict[str, typing.Any] = {
@@ -2121,7 +2111,9 @@ class RedisLock(utils.LockBase['RedisLock']):
             connection_pool=response_pool,
         )
         with self._state_lock:
-            existing: redis.client.Redis | None = self._response_client
+            existing: redis.client.Redis | None = _registered_response_client(
+                self
+            )
             if existing is None:
                 _register_response_client(self, response_client)
                 return response_client
@@ -2153,7 +2145,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         client.
         """
         with self._state_lock:
-            response_client: redis.client.Redis | None = self._response_client
+            response_client: redis.client.Redis | None = (
+                _registered_response_client(self)
+            )
             _register_response_client(self, None)
         if response_client is not None:
             try:
