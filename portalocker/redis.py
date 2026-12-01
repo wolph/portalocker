@@ -120,7 +120,6 @@ import logging
 import os
 import random
 import re
-import sys
 import threading
 import time
 import typing
@@ -618,8 +617,8 @@ def _serves_caller_pool(
     are compared with them, in the same way, so a reply pool derived
     before the caller assigned its pool another limit or another wait
     does not go on serving that pool with the old one. A pool that
-    raises at its limit has no limit among them, so nothing the caller
-    assigns to one replaces its reply pool.
+    raises at its limit has none of its limits among them, so nothing
+    the caller assigns to one replaces its reply pool.
 
     Args:
         entry: The entry found under the identity of ``owner``.
@@ -648,6 +647,29 @@ def _serves_caller_pool(
 #: gives a pool whose caller named none of the three.
 _POOL_LIMITS: tuple[str, ...] = ('max_connections', 'timeout', 'queue_class')
 
+#: The limit of the reply pool of a caller's pool that raises at its
+#: limit: the value its ``max_connections`` attribute is set to once
+#: the pool is built (see `_derive_response_pool`). The number is far
+#: above the reply waits the threads of one process have open on one
+#: client at the same moment, so that no wait raises because of the
+#: others. It is finite because a pool class may build from the
+#: attribute after its constructor ran: a table with a slot per
+#: connection at its first connection, or a queue of that length in
+#: ``reset``, which redis-py calls again in a forked child. A list of
+#: this length takes half a megabyte and a queue of this length is
+#: filled in some tens of milliseconds. A reply wait beyond the limit
+#: gets what the pool class raises at its limit, which for the
+#: ``ConnectionPool`` of redis-py is ``MaxConnectionsError`` on
+#: redis-py 8 and a ``ConnectionError`` on redis-py 5. ``probe`` raises
+#: that error. A fenced ``acquire`` raises it on redis-py 8, because
+#: the lock retries no ``MaxConnectionsError``. On redis-py 5 it counts
+#: the plain ``ConnectionError`` as a failed attempt, tries again
+#: within its timeout and raises ``AlreadyLocked`` when none of the
+#: attempts gets a connection. A self-check that gets the error reports
+#: the lock lost. An ``acquire`` without fencing of a free channel
+#: reads no reply and is granted.
+_REPLY_POOL_LIMIT: int = 2**16
+
 
 def _waits_at_its_limit(pool: redis.connection.ConnectionPool) -> bool:
     """Report whether ``pool`` waits for a connection when it has none left.
@@ -662,9 +684,10 @@ def _waits_at_its_limit(pool: redis.connection.ConnectionPool) -> bool:
     pool of its own. A class that waits without deriving from
     ``BlockingConnectionPool`` gets what a pool that raises gets: a
     reply pool built from the connection arguments alone, with its
-    ``max_connections`` attribute raised afterwards. A class derived
-    from ``BlockingConnectionPool`` that raises gets what a pool that
-    waits gets: the limits of the caller's pool.
+    ``max_connections`` attribute set to `_REPLY_POOL_LIMIT`
+    afterwards. A class derived from ``BlockingConnectionPool`` that
+    raises gets what a pool that waits gets: the limits of the caller's
+    pool.
     """
     return isinstance(pool, redis.connection.BlockingConnectionPool)
 
@@ -727,34 +750,35 @@ def _derive_response_pool(
     what happens next depends on what its class does at its limit (see
     `_waits_at_its_limit`).
 
-    A pool that raises at its limit gets a reply pool without one. The
-    locks on one caller's pool share the reply pool, and the confirm of
-    a fenced grant holds one of its connections while it waits. On
-    4.4.2 a fenced ``acquire`` of a free channel read no reply at all,
-    so with any limit on the reply pool, more such acquires at one
-    moment than the limit raise out of ``acquire`` where 4.4.2 acquired
-    them all. No limit read from the caller's pool can be the right one
-    for that, because the caller sized its pool for its own commands.
-    redis-py compares ``max_connections`` with the number of
-    connections a pool has built every time it builds one, and reads
-    the attribute at that moment. So the attribute of the reply pool is
-    set to ``sys.maxsize`` once the pool is built: the most items a
-    Python container can hold, which no count of connections reaches.
-    The value is not one of redis-py's, whose own default differs
-    between its releases, and it is not handed to the constructor,
-    because a pool class of the caller's may take its limit under
-    another name and pass ``max_connections`` on itself.
+    A pool that raises at its limit gets a reply pool with a limit of
+    the library's own, `_REPLY_POOL_LIMIT`. The locks on one caller's
+    pool share the reply pool, and the confirm of a fenced grant holds
+    one of its connections while it waits. On 4.4.2 a fenced
+    ``acquire`` of a free channel read no reply at all, so more such
+    acquires at one moment than the reply pool has connections raise
+    out of ``acquire`` where 4.4.2 acquired them all. No limit read
+    from the caller's pool can be the right one for that, because the
+    caller sized its pool for its own commands, and neither can the one
+    of redis-py, whose own default differs between its releases and is
+    within reach of a herd in some of them. redis-py compares
+    ``max_connections`` with the number of connections a pool has built
+    every time it builds one, and reads the attribute at that moment.
+    So the attribute of the reply pool is set to `_REPLY_POOL_LIMIT`
+    once the pool is built, whatever its class gave it: more where the
+    class gives less, and less where the class gives more. The value is
+    not handed to the constructor, because a pool class of the caller's
+    may take its limit under another name and pass ``max_connections``
+    on itself.
 
-    A pool that waits at its limit fills a queue of that length when it
-    is built, so it cannot be built without a limit. Its reply pool
-    serves what the caller's pool was sized for instead. On 4.4.2 the
-    replies were read on the caller's own pool, so as many reply waits
-    were open at the same moment as that pool had connections, and a
-    wait beyond them lasted as long as the caller's pool waits. The
-    first build shows what the class gives by itself, a number that
-    differs between releases of redis-py, and the pool is built a
-    second time only when the caller's pool has more connections than
-    that, another wait or another queue class (see
+    The reply pool of a pool that waits at its limit takes no number of
+    the library's. It serves what the caller's pool was sized for
+    instead. On 4.4.2 the replies were read on the caller's own pool,
+    so as many reply waits were open at the same moment as that pool
+    had connections, and a wait beyond them lasted as long as the
+    caller's pool waits. The first build shows what the class gives by
+    itself, a number that differs between releases of redis-py, and the
+    pool is built a second time only when the caller's pool has more
+    connections than that, another wait or another queue class (see
     `_takes_callers_limit`).
 
     Whatever goes wrong after the first build keeps the pool of the
@@ -781,7 +805,7 @@ def _derive_response_pool(
     pool: redis.connection.ConnectionPool = build()
     try:
         if not _waits_at_its_limit(pool):
-            pool.max_connections = sys.maxsize
+            pool.max_connections = _REPLY_POOL_LIMIT
             return pool
         wanted: dict[str, typing.Any] = {
             name: value
@@ -2425,14 +2449,15 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         What a reply pool serves depends on what the caller's pool does
         at its limit. For a pool that raises there, a ``ConnectionPool``
-        that is no ``BlockingConnectionPool``, the reply pool has no
-        limit, so no reply wait raises because of the others that are
-        open at that moment. For a pool that waits there, the reply
-        pool has the wait and the queue class of the caller's pool, and
-        as many connections as the larger of two limits: the caller's,
-        and the one its class gives a pool by itself. So such a pool
-        serves the reply waits it was sized for, as it did when 4.4.2
-        read the replies on that pool itself (see
+        that is no ``BlockingConnectionPool``, the reply pool has the
+        limit of the library (`_REPLY_POOL_LIMIT`), which is far above
+        the reply waits one process has open at the same moment, so no
+        reply wait raises because of the others. For a pool that waits
+        there, the reply pool has the wait and the queue class of the
+        caller's pool, and as many connections as the larger of two
+        limits: the caller's, and the one its class gives a pool by
+        itself. So such a pool serves the reply waits it was sized for,
+        as it did when 4.4.2 read the replies on that pool itself (see
         `_derive_response_pool`).
 
         A pool the derivation cannot clone (an exotic pool class, a

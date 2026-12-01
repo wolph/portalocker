@@ -36,7 +36,6 @@ import platform
 import queue
 import random
 import signal
-import sys
 import threading
 import time
 import typing
@@ -4227,10 +4226,10 @@ def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
     On 4.4.2 a reply subscription took a connection of the caller's
     pool, so two locks that checked or probed at the same moment needed
     four and a pool this small failed them. The reply pool of a pool
-    that raises at its limit has no limit of its own, however small the
-    caller's pool is, and sharing it between the locks must not give it
-    one: each lock then needs one connection of the caller's pool at a
-    time, for its commands.
+    that raises at its limit has the limit of the library, however
+    small the caller's pool is, and sharing it between the locks must
+    not give it a smaller one: each lock then needs one connection of
+    the caller's pool at a time, for its commands.
     """
     connection: client.Redis = _caller_client(max_connections=2)
     # The interval is the budget of a check, and the first check of
@@ -4305,6 +4304,11 @@ def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
 #: The limit of `_SmallPool` and `_SmallBlockingPool` for a caller that
 #: names none. Three reply waits at the same moment pass it.
 _SMALL_LIMIT: int = 2
+
+#: The limit the library gives the reply pool of a pool that raises at
+#: its limit. The number is written out here and not read from the
+#: library, so that a test fails when it changes.
+_PLAIN_REPLY_LIMIT: int = 2**16
 
 
 class _SmallPool(_RecordingPool):
@@ -4476,7 +4480,8 @@ def test_reply_waits_open_at_one_moment_are_all_served(
     the class or with the caller's raises for the wait beyond it, out
     of ``probe`` or ``acquire``. The fenced acquires of free channels
     all succeeded on 4.4.2 whatever those two limits were, so the reply
-    pool of such a pool has no limit. On a pool that waits, the caller
+    pool of such a pool has neither of the two: its limit is one of the
+    library's own, far above both. On a pool that waits, the caller
     sized its pool above its class for these waits, and a reply pool
     with the limit of the class blocks the wait beyond it.
 
@@ -4721,17 +4726,23 @@ def test_reply_pool_of_a_pool_that_waits_for_ever_waits_for_ever(
 
 @pytest.mark.parametrize(
     'named',
-    ['no-limit', 'a-limit-above-the-class', 'a-limit-below-the-class'],
+    [
+        'no-limit',
+        'a-limit-above-the-class',
+        'a-limit-below-the-class',
+        'a-limit-above-the-fixed-one',
+    ],
 )
-def test_reply_pool_of_a_redis_py_pool_that_raises_has_no_limit(
+def test_reply_pool_of_a_redis_py_pool_that_raises_has_one_fixed_limit(
     named: str,
 ) -> None:
-    """The reply pool of a ``ConnectionPool`` has no limit of its own.
+    """The reply pool of a ``ConnectionPool`` has the limit of the library.
 
     Whatever limit the caller gave its pool, and whatever the class
     gives a pool by itself in this release of redis-py, the reply pool
-    has ``sys.maxsize`` for a limit, which no number of reply waits
-    reaches. The caller's own pool keeps the limit it had. Nothing
+    has the one limit the library gives every such pool. Some releases
+    of redis-py give a pool less than that by themselves and some give
+    it more. The caller's own pool keeps the limit it had. Nothing
     connects here.
     """
     of_the_class: int = _bare_pool_client(
@@ -4741,6 +4752,7 @@ def test_reply_pool_of_a_redis_py_pool_that_raises_has_no_limit(
         'no-limit': None,
         'a-limit-above-the-class': of_the_class + 1,
         'a-limit-below-the-class': 1,
+        'a-limit-above-the-fixed-one': _PLAIN_REPLY_LIMIT * 2,
     }
     connection: client.Redis = _bare_pool_client(
         ConnectionPool,
@@ -4753,8 +4765,7 @@ def test_reply_pool_of_a_redis_py_pool_that_raises_has_no_limit(
 
     assert type(reply_pool) is ConnectionPool
     assert reply_pool is not connection.connection_pool
-    assert reply_pool.max_connections == sys.maxsize
-    assert reply_pool.max_connections > max(limit, of_the_class)
+    assert reply_pool.max_connections == _PLAIN_REPLY_LIMIT
     assert connection.connection_pool.max_connections == limit
     assert _shared_reply_pool(connection) is reply_pool
     lock.release()
@@ -4905,12 +4916,12 @@ class _SizeArgumentPool(_RecordingPool):
         )
 
 
-def test_reply_pool_has_no_limit_whatever_the_class_calls_its_own() -> None:
+def test_reply_pool_gets_its_limit_whatever_the_class_calls_its_own() -> None:
     """A pool that raises needs no constructor argument for its reply pool.
 
     The pool class of the caller takes its limit as ``size`` and would
     raise if it were handed ``max_connections``. The reply pool is
-    built from the connection arguments alone and is given no limit
+    built from the connection arguments alone and is given its limit
     afterwards, so it opens more reply waits than the class gives a
     pool by itself and than the caller gave its own.
     """
@@ -4931,6 +4942,45 @@ def test_reply_pool_has_no_limit_whatever_the_class_calls_its_own() -> None:
         for pubsub in open_waits:
             pubsub.close()
         lock.release()
+
+
+class _RoomyPool(_RecordingPool):
+    """A pool that raises, with more room by itself than a reply pool gets."""
+
+    def __init__(
+        self,
+        connection_class: typing.Any,
+        max_connections: int | None = None,
+        **connection_kwargs: typing.Any,
+    ) -> None:
+        super().__init__(
+            connection_class=connection_class,
+            max_connections=max_connections or _PLAIN_REPLY_LIMIT * 2,
+            **connection_kwargs,
+        )
+
+
+def test_class_with_a_larger_limit_gets_the_fixed_reply_limit() -> None:
+    """The limit of the library replaces a larger one of the class.
+
+    The pool class gives a pool more connections by itself than the
+    library gives a reply pool. The reply pool has the limit of the
+    library all the same, so that a class which builds from the
+    attribute builds from the same number in every release of redis-py.
+    The caller's pool keeps what its class gave it.
+    """
+    connection: client.Redis = _caller_client(_RoomyPool)
+    lock: redis.RedisLock = _reuse_lock(connection)
+
+    reply_pool: typing.Any = _reply_pool(lock, connection)
+
+    assert type(reply_pool) is _RoomyPool
+    assert reply_pool is not connection.connection_pool
+    assert connection.connection_pool.max_connections == (
+        _PLAIN_REPLY_LIMIT * 2
+    )
+    assert reply_pool.max_connections == _PLAIN_REPLY_LIMIT
+    lock.release()
 
 
 class _WaitsWithoutTheBaseClassPool(_SmallPool):
@@ -4959,8 +5009,9 @@ def test_pool_with_a_wait_of_its_own_counts_as_one_that_raises() -> None:
     derives from ``ConnectionPool`` alone gets what a pool that raises
     gets. Its reply pool is built from the connection arguments alone,
     so it has the wait of the class and not the caller's, and its
-    ``max_connections`` is raised afterwards. The lock does not read
-    its replies on the caller's command connection because of it.
+    ``max_connections`` is set to the limit of the library afterwards.
+    The lock does not read its replies on the caller's command
+    connection because of it.
     """
     connection: client.Redis = _caller_client(
         _WaitsWithoutTheBaseClassPool,
@@ -4976,9 +5027,214 @@ def test_pool_with_a_wait_of_its_own_counts_as_one_that_raises() -> None:
     assert type(reply_pool) is _WaitsWithoutTheBaseClassPool
     assert reply_pool is not connection.connection_pool
     assert reply_pool.timeout == _PARK_TIMEOUT * 2
-    assert reply_pool.max_connections == sys.maxsize
+    assert reply_pool.max_connections == _PLAIN_REPLY_LIMIT
     assert _shared_reply_pool(connection) is reply_pool
     lock.release()
+
+
+#: The most slots a pool class of these tests builds from its limit:
+#: far more than the reply pool of the library asks of it, and little
+#: enough to build in a test.
+_BUILD_BOUND: int = _PLAIN_REPLY_LIMIT * 4
+
+
+class _TooManySlotsError(MemoryError):
+    """A pool class of these tests was asked to build beyond its bound."""
+
+
+def _slots_to_build(pool: ConnectionPool) -> int:
+    """Return the limit of ``pool``, or raise where it cannot be built from.
+
+    A limit beyond `_BUILD_BOUND` raises before anything is built, so
+    that a limit no machine has the memory for costs a test an
+    exception and not the memory.
+    """
+    slots: int = pool.max_connections
+    if slots > _BUILD_BOUND:
+        raise _TooManySlotsError(f'this pool will not build {slots} slots')
+    return slots
+
+
+class _LazyTablePool(_SmallPool):
+    """A pool that raises and builds a table at its first connection.
+
+    The table has a slot per connection the pool may have at that
+    moment, which is not what its constructor was given once somebody
+    has assigned ``max_connections`` since.
+    """
+
+    def get_connection(
+        self, *args: typing.Any, **kwargs: typing.Any
+    ) -> typing.Any:
+        if 'table' not in vars(self):
+            self.table: list[None] = [None] * _slots_to_build(self)
+        return super().get_connection(*args, **kwargs)
+
+
+class _SlotQueuePool(_SmallPool):
+    """A pool that fills a queue with a slot per connection in ``reset``.
+
+    That is what ``BlockingConnectionPool`` does, here in a class that
+    does not derive from it. redis-py calls ``reset`` from the
+    constructor, and again from ``_checkpid`` when a pool finds itself
+    in another process than the one that built it, which is what the
+    first connection asked of it in a forked child does.
+    """
+
+    def reset(self) -> None:
+        super().reset()
+        self.slots: queue.LifoQueue[None] = queue.LifoQueue(
+            _slots_to_build(self)
+        )
+        while not self.slots.full():
+            self.slots.put_nowait(None)
+
+
+def test_class_that_builds_from_its_limit_refuses_one_past_its_bound() -> None:
+    """The pool classes above raise for a limit they will not build from.
+
+    A limit beyond `_BUILD_BOUND` costs such a class an exception at
+    its first connection, before it has built anything. That is how a
+    limit no table can be built from shows in the tests below, on every
+    release of redis-py.
+    """
+    connection: client.Redis = _caller_client(
+        _LazyTablePool,
+        max_connections=_BUILD_BOUND + 1,
+    )
+
+    with pytest.raises(_TooManySlotsError):
+        connection.ping()
+
+    assert 'table' not in vars(connection.connection_pool)
+
+
+def _lock_on_a_pool_that_builds(
+    pool_class: type[ConnectionPool],
+    **kwargs: typing.Any,
+) -> redis.RedisLock:
+    """Return a lock on a caller's client whose pool builds from its limit.
+
+    The caller's pool has a small limit of its own and the class gives
+    a pool a small one by itself, so the reply pool is the only pool
+    here with another limit. The lock has a long budget for every reply
+    it waits for.
+    """
+    return redis.RedisLock(
+        str(random.random()),
+        connection=_caller_client(
+            pool_class,
+            max_connections=_SMALL_LIMIT + 1,
+        ),
+        thread_sleep_time=0.01,
+        unavailable_timeout=_CHECK_BUDGET,
+        interrupt_on_lost=False,
+        **kwargs,
+    )
+
+
+def _probe_while_held(lock: redis.RedisLock) -> tuple[list[str], str]:
+    """Return who ``lock`` sees in a probe, and who held its channel then."""
+    holder: redis.RedisLock = redis.RedisLock(
+        lock.channel,
+        connection=_another_client(lock.get_connection()),
+        thread_sleep_time=0.01,
+    )
+    holder.acquire()
+    try:
+        return (
+            [found.holder_id for found in lock.probe()],
+            holder.holder_id,
+        )
+    finally:
+        holder.release()
+
+
+def test_probe_on_a_pool_class_that_builds_from_its_limit() -> None:
+    """The limit of a reply pool is a number its class can build from.
+
+    The caller's pool class builds a table with a slot per connection
+    at its first connection. On 4.4.2 the replies were read on the
+    caller's pool, whose table has the few slots the caller asked for.
+    The reply pool gets its limit from the library after it is built,
+    and its table is built from that limit at the first reply wait. A
+    limit no table can be built from fails every probe on such a class.
+    """
+    lock: redis.RedisLock = _lock_on_a_pool_that_builds(_LazyTablePool)
+    try:
+        seen, holder_id = _probe_while_held(lock)
+        assert seen == [holder_id]
+        callers_pool: typing.Any = lock.get_connection().connection_pool
+        reply_pool: typing.Any = _reply_pool(lock, lock.get_connection())
+        assert len(reply_pool.table) == _PLAIN_REPLY_LIMIT
+        assert len(callers_pool.table) == _SMALL_LIMIT + 1
+    finally:
+        lock.release()
+
+
+def test_fenced_acquire_on_a_pool_class_that_builds_from_its_limit() -> None:
+    """As the test above, for the confirm of a fenced grant.
+
+    A fenced ``acquire`` of a free channel read no reply on 4.4.2 and
+    was granted. The confirm of the grant reads one on the reply pool.
+    """
+    lock: redis.RedisLock = _lock_on_a_pool_that_builds(
+        _LazyTablePool,
+        fencing=True,
+    )
+    try:
+        lock.acquire(timeout=0)
+        assert lock.fence_token is not None
+        lock.ensure_held()
+    finally:
+        lock.release()
+
+
+def test_self_check_on_a_pool_class_that_builds_from_its_limit() -> None:
+    """As the tests above, for the first self-check of a held lock.
+
+    A check that cannot get a connection of the reply pool reports a
+    healthy lock lost.
+    """
+    lock: redis.RedisLock = _lock_on_a_pool_that_builds(
+        _LazyTablePool,
+        self_check_interval=_CHECK_BUDGET,
+    )
+    try:
+        lock.acquire(timeout=0)
+        assert _passes_a_self_check(lock)
+        assert not lock.lost
+        lock.ensure_held()
+    finally:
+        lock.release()
+
+
+def test_reply_wait_is_answered_after_the_reset_of_a_forked_child() -> None:
+    """A reply pool whose class fills a queue in ``reset`` survives a fork.
+
+    The first reply wait in a forked child makes redis-py call
+    ``reset`` on the reply pool, because the pool was built by another
+    process. Here the pool is told that another process built it, so
+    the same call is made without a fork. ``reset`` fills its queue
+    from the limit the pool has by then, which is the one the library
+    assigned after the build and not the one of the constructor. A
+    limit no queue can be filled to keeps the child inside that loop.
+    """
+    lock: redis.RedisLock = _lock_on_a_pool_that_builds(_SlotQueuePool)
+    try:
+        seen, holder_id = _probe_while_held(lock)
+        assert seen == [holder_id]
+        reply_pool: typing.Any = _reply_pool(lock, lock.get_connection())
+        assert reply_pool.slots.qsize() == _SMALL_LIMIT
+
+        reply_pool.pid = os.getpid() + 1
+        seen, holder_id = _probe_while_held(lock)
+
+        assert seen == [holder_id]
+        assert reply_pool.pid == os.getpid()
+        assert reply_pool.slots.qsize() == _PLAIN_REPLY_LIMIT
+    finally:
+        lock.release()
 
 
 @pytest.mark.parametrize(
@@ -5007,10 +5263,10 @@ def test_lock_with_its_own_connection_gets_a_reply_pool_like_any_other(
     The lock is given ``redis_kwargs`` with a ``connection_pool`` that
     has more connections than its class gives a pool by itself, and
     builds its client on it. The lock shares no reply pool, and the one
-    it derives is built as the shared one is: without a limit for a
-    pool that raises, where more reply waits open than both limits
-    allow, and with the limit and the wait of the pool in
-    ``redis_kwargs`` for a pool that waits.
+    it derives is built as the shared one is: with the limit of the
+    library for a pool that raises, where more reply waits open than
+    the limit of the class and the caller's allow, and with the limit
+    and the wait of the pool in ``redis_kwargs`` for a pool that waits.
     """
     pool: typing.Any = _caller_client(
         pool_class, **pool_kwargs
@@ -5044,12 +5300,13 @@ def test_lock_with_its_own_connection_gets_a_reply_pool_like_any_other(
         lock.release()
 
 
-def test_reply_pool_of_a_lock_that_sizes_its_own_pool_has_no_limit() -> None:
+def test_lock_that_sizes_its_own_pool_gets_the_fixed_reply_limit() -> None:
     """``redis_kwargs`` that size the pool of a lock do not size its replies.
 
     The lock builds its client from ``max_connections`` alone, so the
     pool is a ``ConnectionPool`` of redis-py with that limit, and its
-    reply pool has none. Nothing connects here.
+    reply pool has the limit the library gives every such pool. Nothing
+    connects here.
     """
     lock: redis.RedisLock = redis.RedisLock(
         str(random.random()),
@@ -5063,7 +5320,7 @@ def test_reply_pool_of_a_lock_that_sizes_its_own_pool_has_no_limit() -> None:
 
     assert type(reply_pool) is ConnectionPool
     assert reply_pool is not connection.connection_pool
-    assert reply_pool.max_connections == sys.maxsize
+    assert reply_pool.max_connections == _PLAIN_REPLY_LIMIT
     assert connection.connection_pool.max_connections == 1
     assert _shared_entry(connection) is None
     lock.release()
