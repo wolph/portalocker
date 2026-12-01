@@ -154,10 +154,16 @@ Unreleased:
    attempt such as ``acquire(timeout=0)`` raises ``AlreadyLocked`` on a
    free channel where 4.4.2 acquired. An ``acquire`` with a timeout
    retries, takes longer, and ends in ``AlreadyLocked`` when every
-   attempt misses the reply. A reply longer than the frame bound is
-   ignored like any other frame, the lock's own included. A lock that
-   probed or runs self-checks keeps one extra connection for the
-   replies until ``release``.
+   attempt misses the reply. The time includes building the connection
+   the reply is read on, which the first hold on a client pays, and
+   every hold of a lock that builds its own connection. A reply longer
+   than the frame bound is ignored like any other frame, the lock's own
+   included. The locks on one client read their replies through one
+   extra connection pool, which stays for as long as the client's pool
+   does. A connection in it is open only while a probe, a self-check
+   or the confirm of a fenced grant waits for replies. A lock that
+   builds its own connection has such a pool of its own, until
+   ``release``.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
