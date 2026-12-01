@@ -2984,3 +2984,39 @@ def test_copy_leaves_a_slot_the_state_left_out_empty(
 
     assert type(twin) is _SlotHolderWithoutStateRedisLock
     assert not hasattr(twin, 'holder_id')
+
+
+class _SlotHolderWithDefaultRedisLock(_SlotHolderWithoutStateRedisLock):
+    """Answers for its empty ``holder_id`` slot with a default of its own."""
+
+    def __getattr__(self, name: str) -> typing.Any:
+        if name == 'holder_id':
+            return 'default-of-the-class'
+        raise AttributeError(name)
+
+
+@pytest.mark.parametrize('operation', [copy.copy, copy.deepcopy])
+def test_copy_leaves_an_empty_slot_empty_whatever_getattr_answers(
+    operation: typing.Callable[[redis.RedisLock], redis.RedisLock],
+) -> None:
+    """A ``__getattr__`` default does not make an empty slot a filled one.
+
+    The state of the class leaves the slot out, so the twin has nothing
+    in it, as on 4.4.2, and reads the default of the class. A
+    ``holder_id`` written into that slot replaced the default behind
+    the back of the class.
+    """
+    decoding, _raw = _fake_server_pair()
+    lock: _SlotHolderWithDefaultRedisLock = _SlotHolderWithDefaultRedisLock(
+        str(random.random()),
+        connection=decoding,
+    )
+    slot: typing.Any = vars(_SlotHolderRedisLock)['holder_id']
+    assert slot.__get__(lock, type(lock)) == lock.holder_id
+
+    twin: redis.RedisLock = operation(lock)
+
+    assert type(twin) is _SlotHolderWithDefaultRedisLock
+    with pytest.raises(AttributeError):
+        slot.__get__(twin, type(twin))
+    assert twin.holder_id == 'default-of-the-class'

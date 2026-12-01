@@ -291,6 +291,29 @@ def _slot_names(cls: type) -> list[str]:
     return names
 
 
+def _slot_is_filled(instance: object, name: str) -> bool:
+    """Tell whether the slot ``name`` of ``instance`` holds a value.
+
+    The slot is read with the attribute lookup of ``object`` itself. An
+    empty slot raises `AttributeError` there, and nothing else is
+    asked. ``hasattr`` goes on to the ``__getattr__`` of the class,
+    which may answer with a default for the name, and such a default
+    says nothing about the slot.
+
+    Args:
+        instance: The object that has the slot.
+        name: The name the slot is stored under, see `_slot_names`.
+
+    Returns:
+        Whether the slot has a value.
+    """
+    try:
+        object.__getattribute__(instance, name)
+    except AttributeError:
+        return False
+    return True
+
+
 def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
     """Apply `RedisLock._copy_state` output the way ``copy`` would.
 
@@ -1423,7 +1446,10 @@ class RedisLock(utils.LockBase['RedisLock']):
         `holder_id` of the original in a slot was no holder of its own.
         A subclass whose state hooks leave an attribute out gets a twin
         without it, as it did before `__copy__` existed, instead of one
-        this method completed behind its back.
+        this method completed behind its back. That holds for a slot
+        too: one the restored state left empty stays empty, also when a
+        ``__getattr__`` of the class answers for the name, see
+        `_slot_is_filled`.
 
         A connection the original created is the original's to close,
         so the twin drops it. A connection the caller supplied stays
@@ -1460,7 +1486,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         for name, value in fresh.items():
             if name in restored:
                 restored[name] = value
-            elif name in slots and hasattr(twin, name):
+            elif name in slots and _slot_is_filled(twin, name):
                 # Stored through the slot itself, past a subclass's
                 # ``__setattr__``, like the dictionary entries above.
                 object.__setattr__(twin, name, value)
