@@ -25,6 +25,7 @@ import _thread
 import contextlib
 import copy
 import copyreg
+import functools
 import gc
 import itertools
 import json
@@ -32,6 +33,7 @@ import logging
 import os
 import pickle
 import platform
+import queue
 import random
 import signal
 import threading
@@ -41,14 +43,22 @@ import weakref
 
 import fakeredis
 import pytest
-from redis import client
+from redis import (
+    client,
+    exceptions as redis_exceptions,
+)
 from redis.connection import BlockingConnectionPool, ConnectionPool
 
 import portalocker
 from portalocker import exceptions, redis, utils
 
 from . import test_redis as _shared
-from .test_redis import ConnectionFactory, _disable_ping_handler, _wait_for
+from .test_redis import (
+    ConnectionFactory,
+    _disable_ping_handler,
+    _lost,
+    _wait_for,
+)
 
 
 @pytest.fixture(autouse=True)
@@ -3220,15 +3230,22 @@ class _RecordingPool(ConnectionPool):
 
 
 class _RecordingBlockingPool(BlockingConnectionPool):
-    """A blocking pool that records every ``disconnect`` it is asked for."""
+    """A blocking pool that records every ``disconnect`` it is asked for.
+
+    The call is handed on with the arguments it came with and no
+    others, because ``BlockingConnectionPool.disconnect`` takes none on
+    redis-py 5.0.
+    """
 
     def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
         self.disconnect_calls: list[bool] = []
         super().__init__(*args, **kwargs)  # type: ignore[no-untyped-call]
 
-    def disconnect(self, inuse_connections: bool = True) -> None:
-        self.disconnect_calls.append(inuse_connections)
-        super().disconnect(inuse_connections)
+    def disconnect(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        self.disconnect_calls.append(
+            args[0] if args else kwargs.get('inuse_connections', True)
+        )
+        super().disconnect(*args, **kwargs)
 
 
 class _OldSignaturePool(_RecordingBlockingPool):
@@ -3389,13 +3406,14 @@ def _threads_start_untraced() -> typing.Generator[None, None, None]:
 def _bare_pool_client(
     pool_class: type[ConnectionPool],
     client_class: type[client.Redis] = client.Redis,
+    **pool_kwargs: typing.Any,
 ) -> client.Redis:
     """Return a client on a pool of ``pool_class`` that never connects.
 
     The connection class is the one of redis-py, and nothing listens on
     port 1.
     """
-    return client_class(connection_pool=pool_class(port=1))
+    return client_class(connection_pool=pool_class(port=1, **pool_kwargs))
 
 
 def _fake_caller_client() -> client.Redis:
@@ -3422,11 +3440,15 @@ def test_reply_pool_goes_when_the_callers_pool_is_collected(
     build: typing.Callable[[], client.Redis],
     hold: bool,
 ) -> None:
-    """Nothing the module keeps holds a caller's pool or client alive.
+    """The module keeps no caller's pool or client of these five alive.
 
     The entry of a caller's pool keeps the reply pool and the
-    connection arguments it was derived from. Neither may reach back
-    to the caller's pool or client, or the entry would never go.
+    connection arguments it was derived from. With the arguments
+    redis-py and fakeredis give a client by themselves, which is what
+    the five have, neither reaches back to the caller's pool or client,
+    and the entry goes with the pool. A connection argument that does
+    reach back keeps the entry and both pools for the life of the
+    process. No case here has one.
     """
     connection: client.Redis = build()
     lock: redis.RedisLock = _reuse_lock(connection)
@@ -4111,7 +4133,10 @@ def test_callers_pool_is_collected_while_another_thread_derives() -> None:
 
     The entry is removed by a weak reference callback, which runs on
     whatever thread the collector happens to run on. The table has no
-    lock that callback could wait for.
+    lock that callback could wait for, so the entry is gone while the
+    derivation is still parked. A callback that waited for a lock the
+    derivation holds would let the collection return only once the
+    derivation had given up waiting for this test.
     """
     connection: client.Redis = _caller_client()
     lock: redis.RedisLock = _reuse_lock(connection)
@@ -4123,10 +4148,11 @@ def test_callers_pool_is_collected_while_another_thread_derives() -> None:
     other: client.Redis = _caller_client()
     released: threading.Event = threading.Event()
     inside: threading.Event = threading.Event()
+    let_go_by_the_test: list[bool] = []
 
     def parked() -> ConnectionPool:
         inside.set()
-        released.wait(_PARK_TIMEOUT)
+        let_go_by_the_test.append(released.wait(_PARK_TIMEOUT))
         return ConnectionPool()
 
     deriving: threading.Thread = threading.Thread(
@@ -4146,6 +4172,8 @@ def test_callers_pool_is_collected_while_another_thread_derives() -> None:
         released.set()
         deriving.join(_PARK_TIMEOUT)
 
+    assert let_go_by_the_test == [True]
+
 
 def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
     monkeypatch: pytest.MonkeyPatch,
@@ -4154,10 +4182,11 @@ def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
 
     On 4.4.2 a reply subscription took a connection of the caller's
     pool, so two locks that checked or probed at the same moment needed
-    four and a pool this small failed them. The reply pool has no
-    limit of its own, and sharing it between the locks must not bring
-    one in: each lock then needs one connection of the caller's pool
-    at a time, for its commands.
+    four and a pool this small failed them. The reply pool is never
+    smaller than its class makes a pool by itself, however small the
+    caller's pool is, and sharing it between the locks must not make
+    it so: each lock then needs one connection of the caller's pool at
+    a time, for its commands.
     """
     connection: client.Redis = _caller_client(max_connections=2)
     # The interval is the budget of a check, and the first check of
@@ -4225,3 +4254,646 @@ def test_two_locks_on_a_small_callers_pool_check_and_probe_together(
         holder.release()
 
     assert seen == [[holder.holder_id]] * 10
+
+
+# --- the limits of the reply pool of a caller's pool -----------------------
+
+#: The limit of `_SmallPool` and `_SmallBlockingPool` for a caller that
+#: names none. Three reply waits at the same moment pass it.
+_SMALL_LIMIT: int = 2
+
+
+class _SmallPool(_RecordingPool):
+    """A pool class whose own limit a test can reach.
+
+    A reply pool is of the class of the caller's pool, so a reply pool
+    that is not told the caller's limit has the limit of that class.
+    The limit of the pool classes of redis-py differs between its
+    releases and is out of reach of a test in some of them. This class
+    stands in with a limit that three waits pass.
+    """
+
+    def __init__(
+        self,
+        connection_class: typing.Any,
+        max_connections: int | None = None,
+        **connection_kwargs: typing.Any,
+    ) -> None:
+        super().__init__(
+            connection_class=connection_class,
+            max_connections=max_connections or _SMALL_LIMIT,
+            **connection_kwargs,
+        )
+
+
+class _SmallBlockingPool(_RecordingBlockingPool):
+    """As `_SmallPool`, for a pool that waits when it has no connection.
+
+    The wait of the class is longer than any wait of a test, so a reply
+    pool that has it instead of the caller's shows as a blocked thread.
+    """
+
+    def __init__(
+        self,
+        max_connections: int | None = None,
+        timeout: float | None = _PARK_TIMEOUT * 2,
+        **kwargs: typing.Any,
+    ) -> None:
+        super().__init__(
+            max_connections=max_connections or _SMALL_LIMIT,
+            timeout=timeout,
+            **kwargs,
+        )
+
+
+class _ReplyWaits:
+    """Parks every other thread right after it opens a reply subscription.
+
+    A parked thread has taken its connection from the reply pool, so
+    the number of threads parked is the number of reply waits that are
+    open at the same moment. The thread of the test is never parked.
+    """
+
+    def __init__(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        reply_pool: typing.Any,
+    ) -> None:
+        self.parked: list[threading.Thread] = []
+        self.go: threading.Event = threading.Event()
+        original: typing.Callable[..., typing.Any] = client.PubSub.subscribe
+        waits: _ReplyWaits = self
+        test_thread: threading.Thread = threading.current_thread()
+
+        def subscribe(
+            pubsub: client.PubSub,
+            *args: typing.Any,
+            **kwargs: typing.Any,
+        ) -> typing.Any:
+            result: typing.Any = original(pubsub, *args, **kwargs)
+            if (
+                pubsub.connection_pool is reply_pool
+                and threading.current_thread() is not test_thread
+            ):
+                waits.parked.append(threading.current_thread())
+                waits.go.wait(_PARK_TIMEOUT)
+            return result
+
+        monkeypatch.setattr(client.PubSub, 'subscribe', subscribe)
+
+
+def _outcome(operation: typing.Callable[[], object]) -> object:
+    """Return what ``operation`` returns, or the exception it raises."""
+    try:
+        return operation()
+    except Exception as error:  # noqa: BLE001 - the outcome is the row
+        return error
+
+
+@pytest.mark.parametrize('pool_class', [_SmallPool, _SmallBlockingPool])
+@pytest.mark.parametrize('operation', ['probe', 'acquire'])
+def test_reply_waits_the_callers_pool_is_sized_for_are_open_together(
+    monkeypatch: pytest.MonkeyPatch,
+    pool_class: type[ConnectionPool],
+    operation: str,
+) -> None:
+    """A caller's pool serves the reply waits the caller sized it for.
+
+    The caller's pool has a higher limit than its class gives a pool by
+    itself, and more locks than that class limit probe a held channel
+    at the same moment, each from ``probe`` or from ``acquire``. On
+    4.4.2 the replies were read on the caller's pool, which served
+    them. A reply pool with the limit of the class does not: on a pool
+    that raises, the wait beyond it raises out of ``probe`` or
+    ``acquire``, and on a pool that waits it blocks.
+    """
+    waiting: int = _SMALL_LIMIT + 1
+    connection: client.Redis = _caller_client(
+        pool_class,
+        max_connections=_SMALL_LIMIT * 4,
+    )
+    channel: str = str(random.random())
+    holder: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=_another_client(connection),
+        thread_sleep_time=0.01,
+    )
+    locks: list[redis.RedisLock] = [
+        redis.RedisLock(
+            channel,
+            connection=connection,
+            thread_sleep_time=0.01,
+            unavailable_timeout=_PARK_TIMEOUT,
+        )
+        for _ in range(waiting)
+    ]
+    outcomes: list[object] = []
+    holder.acquire()
+    waits: _ReplyWaits = _ReplyWaits(
+        monkeypatch,
+        _reply_pool(locks[0], connection),
+    )
+    threads: list[threading.Thread] = [
+        threading.Thread(
+            target=lambda lock=lock: outcomes.append(
+                _outcome(
+                    lock.probe
+                    if operation == 'probe'
+                    else functools.partial(lock.acquire, timeout=0)
+                )
+            ),
+            daemon=True,
+        )
+        for lock in locks
+    ]
+    try:
+        for thread in threads:
+            thread.start()
+        _wait_for(
+            lambda: len(waits.parked) + len(outcomes) >= waiting,
+            _PARK_TIMEOUT,
+        )
+        assert outcomes == []
+        assert len(waits.parked) == waiting
+    finally:
+        waits.go.set()
+        for thread in threads:
+            thread.join(_PARK_TIMEOUT)
+        for lock in locks:
+            lock.release()
+        holder.release()
+
+    if operation == 'probe':
+        assert [
+            [
+                found.holder_id
+                for found in typing.cast('list[typing.Any]', seen)
+            ]
+            for seen in outcomes
+        ] == [[holder.holder_id]] * waiting
+    else:
+        assert [type(outcome) for outcome in outcomes] == (
+            [exceptions.AlreadyLocked] * waiting
+        )
+
+
+@pytest.mark.parametrize('pool_class', [_SmallPool, _SmallBlockingPool])
+def test_self_checks_the_callers_pool_is_sized_for_are_open_together(
+    monkeypatch: pytest.MonkeyPatch,
+    pool_class: type[ConnectionPool],
+) -> None:
+    """No held lock is lost because the self-checks of others overlap.
+
+    As the test above, for the reply wait of a self-check. A reply pool
+    with the limit of the class cannot open the check beyond it: on a
+    pool that raises, that lock reports itself lost. Every self-check
+    is parked from the first one on, and only the moment at which all
+    of them are open is judged, so no check has to finish in its
+    budget: a check reports nothing while it is parked, and the locks
+    are released as the checks are let go.
+    """
+    waiting: int = _SMALL_LIMIT + 1
+    connection: client.Redis = _caller_client(
+        pool_class,
+        max_connections=_SMALL_LIMIT * 4,
+    )
+    locks: list[redis.RedisLock] = [
+        _reuse_lock(connection, self_check_interval=_REUSE_BUDGET / 5)
+        for _ in range(waiting)
+    ]
+    waits: _ReplyWaits = _ReplyWaits(
+        monkeypatch,
+        _reply_pool(locks[0], connection),
+    )
+    try:
+        for lock in locks:
+            lock.acquire(timeout=0)
+        _wait_for(
+            lambda: len(waits.parked) >= waiting or any(map(_lost, locks)),
+            _PARK_TIMEOUT,
+        )
+        assert [_lost(lock) for lock in locks] == [False] * waiting
+        assert len(waits.parked) == waiting
+    finally:
+        waits.go.set()
+        for lock in locks:
+            lock.release()
+
+
+def test_wait_on_an_exhausted_reply_pool_is_the_callers() -> None:
+    """A reply pool waits as long as the caller's pool and queues like it.
+
+    With every connection of the reply pool taken, the next reply wait
+    raises what the caller's own pool raises when it is exhausted, after
+    the wait the caller chose and not after the longer one of the class.
+    """
+    connection: client.Redis = _caller_client(
+        _SmallBlockingPool,
+        max_connections=_SMALL_LIMIT + 1,
+        timeout=_REUSE_BUDGET / 10,
+        queue_class=queue.Queue,
+    )
+    caller_pool: typing.Any = connection.connection_pool
+    lock: redis.RedisLock = _reuse_lock(connection)
+    response_client: client.Redis = lock._get_response_client(connection)
+    reply_pool: typing.Any = response_client.connection_pool
+    assert reply_pool is not caller_pool
+    assert reply_pool.max_connections == caller_pool.max_connections
+    assert reply_pool.timeout == caller_pool.timeout
+    assert reply_pool.queue_class is queue.Queue
+    assert type(reply_pool.pool) is queue.Queue
+    open_waits: list[client.PubSub] = []
+    try:
+        for _ in range(reply_pool.max_connections):
+            open_waits.append(lock._get_pubsub(response_client))
+            open_waits[-1].subscribe(str(random.random()))
+        late: client.PubSub = lock._get_pubsub(response_client)
+        with pytest.raises(
+            redis_exceptions.ConnectionError,
+            match='No connection available',
+        ):
+            late.subscribe(str(random.random()))
+    finally:
+        for pubsub in open_waits:
+            pubsub.close()
+        lock.release()
+
+
+def test_reply_pool_of_a_pool_that_waits_for_ever_waits_for_ever(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller's pool without a wait gives a reply pool without one.
+
+    The caller built its blocking pool with ``timeout=None``: a caller
+    of that pool waits for a connection until one is handed back. On
+    4.4.2 a reply wait on it did the same and was served. A reply pool
+    with the wait of the class would raise for that wait once the wait
+    of the class had passed. With every connection of the reply pool
+    taken, the next reply wait is asked to wait without an end, is
+    still waiting when the test looks, and is served as soon as one of
+    the others closes. No time is measured.
+    """
+    connection: client.Redis = _caller_client(
+        _SmallBlockingPool,
+        max_connections=_SMALL_LIMIT + 1,
+        timeout=None,
+    )
+    lock: redis.RedisLock = _reuse_lock(connection)
+    response_client: client.Redis = lock._get_response_client(connection)
+    reply_pool: typing.Any = response_client.connection_pool
+    open_waits: list[client.PubSub] = []
+    asked_to_wait: list[float | None] = []
+    waiting: threading.Event = threading.Event()
+    outcomes: list[object] = []
+    take: typing.Callable[..., typing.Any] = reply_pool.pool.get
+
+    def get(block: bool = True, timeout: float | None = None) -> typing.Any:
+        asked_to_wait.append(timeout)
+        waiting.set()
+        return take(block=block, timeout=timeout)
+
+    late: client.PubSub = lock._get_pubsub(response_client)
+    thread: threading.Thread = threading.Thread(
+        target=lambda: outcomes.append(
+            _outcome(functools.partial(late.subscribe, str(random.random())))
+        ),
+        daemon=True,
+    )
+    try:
+        for _ in range(reply_pool.max_connections):
+            open_waits.append(lock._get_pubsub(response_client))
+            open_waits[-1].subscribe(str(random.random()))
+        monkeypatch.setattr(reply_pool.pool, 'get', get)
+        thread.start()
+        assert waiting.wait(_PARK_TIMEOUT)
+        assert asked_to_wait == [None]
+        assert outcomes == []
+        open_waits.pop().close()
+        thread.join(_PARK_TIMEOUT)
+        assert outcomes == [None]
+    finally:
+        for pubsub in open_waits:
+            pubsub.close()
+        thread.join(_PARK_TIMEOUT)
+        late.close()
+        lock.release()
+
+
+@pytest.mark.parametrize(
+    ('pool_class', 'pool_kwargs'),
+    [
+        (ConnectionPool, {}),
+        (BlockingConnectionPool, {'timeout': None}),
+        (BlockingConnectionPool, {'timeout': True}),
+        (
+            BlockingConnectionPool,
+            {'timeout': _REUSE_BUDGET, 'queue_class': queue.Queue},
+        ),
+    ],
+    ids=[
+        'pool',
+        'blocking-pool-that-waits-for-ever',
+        'blocking-pool-with-a-bool-for-a-wait',
+        'blocking-pool',
+    ],
+)
+@pytest.mark.parametrize(
+    'above',
+    [True, False],
+    ids=['above-the-class', 'below-the-class'],
+)
+def test_reply_pool_of_a_redis_py_pool_is_never_the_smaller_one(
+    pool_class: type[ConnectionPool],
+    pool_kwargs: dict[str, typing.Any],
+    above: bool,
+) -> None:
+    """The reply pool has the larger of the caller's limit and the class's.
+
+    The limit a pool class of redis-py gives a pool whose caller names
+    none is read from such a pool, because it differs between releases.
+    A caller's limit above it is taken, so the caller's pool serves the
+    reply waits it was sized for. A caller's limit below it is not: the
+    reply pool then keeps the limit of the class, which is what it had
+    before the caller's limit was looked at. The wait and the queue
+    class are the caller's in both cases. Nothing connects here.
+    """
+    class_limit: int = _bare_pool_client(
+        pool_class
+    ).connection_pool.max_connections
+    limit: int = class_limit + 1 if above else 1
+    connection: client.Redis = _bare_pool_client(
+        pool_class,
+        max_connections=limit,
+        **pool_kwargs,
+    )
+    lock: redis.RedisLock = _reuse_lock(connection)
+
+    reply_pool: typing.Any = _reply_pool(lock, connection)
+
+    assert type(reply_pool) is pool_class
+    assert reply_pool is not connection.connection_pool
+    assert reply_pool.max_connections == max(limit, class_limit)
+    for name, value in pool_kwargs.items():
+        assert getattr(reply_pool, name) == value
+    lock.release()
+
+
+class _SizeArgumentPool(_RecordingPool):
+    """A pool class that takes its limit as ``size`` and under no other name.
+
+    Handed ``max_connections`` it raises the ``TypeError`` of an
+    argument given twice.
+    """
+
+    def __init__(
+        self,
+        connection_class: typing.Any,
+        size: int = _SMALL_LIMIT,
+        **connection_kwargs: typing.Any,
+    ) -> None:
+        super().__init__(
+            connection_class=connection_class,
+            max_connections=size,
+            **connection_kwargs,
+        )
+
+
+class _KeepsEveryArgumentPool(_RecordingPool):
+    """A pool class that hands every argument it does not know to a connection.
+
+    Handed ``max_connections`` it raises nothing. The argument lands
+    among the connection arguments, and the first connection the pool
+    builds is given it.
+    """
+
+    def __init__(
+        self,
+        connection_class: typing.Any,
+        size: int = _SMALL_LIMIT,
+        **connection_kwargs: typing.Any,
+    ) -> None:
+        unknown: dict[str, typing.Any] = {
+            name: connection_kwargs.pop(name)
+            for name in ('max_connections', 'timeout', 'queue_class')
+            if name in connection_kwargs
+        }
+        super().__init__(
+            connection_class=connection_class,
+            max_connections=size,
+            **connection_kwargs,
+        )
+        self.connection_kwargs.update(unknown)
+
+
+class _RefusesALimitPool(_SizeArgumentPool):
+    """A pool class that checks its arguments and refuses a limit by name."""
+
+    #: What the constructor raises when handed ``max_connections``.
+    refusal: type[Exception] = ValueError
+
+    def __init__(
+        self,
+        connection_class: typing.Any,
+        size: int = _SMALL_LIMIT,
+        **connection_kwargs: typing.Any,
+    ) -> None:
+        if 'max_connections' in connection_kwargs:
+            raise self.refusal('this pool is sized with size')
+        super().__init__(
+            connection_class=connection_class,
+            size=size,
+            **connection_kwargs,
+        )
+
+
+class _LacksALimitPool(_RefusesALimitPool):
+    """As `_RefusesALimitPool`, with the error of a missing attribute."""
+
+    refusal: type[Exception] = AttributeError
+
+
+@pytest.mark.parametrize(
+    'pool_class',
+    [
+        _SizeArgumentPool,
+        _RefusesALimitPool,
+        _LacksALimitPool,
+        _KeepsEveryArgumentPool,
+    ],
+)
+def test_pool_class_that_takes_no_limit_still_gets_a_reply_pool(
+    pool_class: type[ConnectionPool],
+) -> None:
+    """A pool class that cannot be told the caller's limit keeps its own.
+
+    The caller's pool has a higher limit than its class gives by itself,
+    under an argument name the derivation does not know. The reply pool
+    is then built as before the caller's limit was looked at, with the
+    limit of the class. The lock never reads its replies on the caller's
+    command connection because of it, and no argument the pool class
+    did not ask for reaches a connection.
+    """
+    connection: client.Redis = _caller_client(
+        pool_class,
+        size=_SMALL_LIMIT * 4,
+    )
+    assert connection.connection_pool.max_connections == _SMALL_LIMIT * 4
+    lock: redis.RedisLock = _reuse_lock(connection)
+
+    response_client: client.Redis = lock._get_response_client(connection)
+
+    assert response_client is not connection
+    reply_pool: typing.Any = response_client.connection_pool
+    assert type(reply_pool) is pool_class
+    assert reply_pool.max_connections == _SMALL_LIMIT
+    assert 'max_connections' not in reply_pool.connection_kwargs
+    assert _shared_reply_pool(connection) is reply_pool
+    reading: client.PubSub = lock._get_pubsub(response_client)
+    try:
+        reading.subscribe(str(random.random()))
+    finally:
+        reading.close()
+        lock.release()
+
+
+@pytest.mark.parametrize(
+    ('name', 'spoil'),
+    [
+        ('max_connections', lambda pool: delattr(pool, 'max_connections')),
+        ('timeout', lambda pool: delattr(pool, 'timeout')),
+        ('queue_class', lambda pool: delattr(pool, 'queue_class')),
+        (
+            'max_connections',
+            lambda pool: setattr(pool, 'max_connections', 'many'),
+        ),
+        (
+            'max_connections',
+            lambda pool: setattr(pool, 'max_connections', 2.5),
+        ),
+        (
+            'max_connections',
+            lambda pool: setattr(pool, 'max_connections', None),
+        ),
+        (
+            'max_connections',
+            lambda pool: setattr(pool, 'max_connections', True),
+        ),
+        ('timeout', lambda pool: setattr(pool, 'timeout', 'long')),
+        ('timeout', lambda pool: setattr(pool, 'timeout', object())),
+        ('queue_class', lambda pool: setattr(pool, 'queue_class', 'fifo')),
+    ],
+    ids=[
+        'no-limit',
+        'no-timeout',
+        'no-queue-class',
+        'limit-is-a-str',
+        'limit-is-a-float',
+        'limit-is-none',
+        'limit-is-a-bool',
+        'timeout-is-a-str',
+        'timeout-is-an-object',
+        'queue-class-is-a-str',
+    ],
+)
+def test_limit_the_callers_pool_cannot_give_is_the_one_of_the_class(
+    name: str,
+    spoil: typing.Callable[[typing.Any], None],
+) -> None:
+    """A limit that is missing or unusable is left to the pool class.
+
+    The caller's pool has lost one of its three limits, or holds a
+    value there that no pool could be built with. The reply pool then
+    has what the class gives for that one and the caller's for the
+    other two, and the lock never reads its replies on the caller's
+    command connection because of it.
+    """
+    of_the_class: typing.Any = _caller_client(
+        _SmallBlockingPool
+    ).connection_pool
+    limits: dict[str, typing.Any] = {
+        'max_connections': _SMALL_LIMIT * 4,
+        'timeout': _REUSE_BUDGET,
+        'queue_class': queue.Queue,
+    }
+    connection: client.Redis = _caller_client(_SmallBlockingPool, **limits)
+    spoil(connection.connection_pool)
+    lock: redis.RedisLock = _reuse_lock(connection)
+
+    response_client: client.Redis = lock._get_response_client(connection)
+
+    assert response_client is not connection
+    reply_pool: typing.Any = response_client.connection_pool
+    assert type(reply_pool) is _SmallBlockingPool
+    limits[name] = getattr(of_the_class, name)
+    assert {key: getattr(reply_pool, key) for key in limits} == limits
+    lock.release()
+
+
+def test_limit_the_pool_class_does_not_have_is_not_passed_on() -> None:
+    """A wait on a pool class that never waits is not a limit of it.
+
+    The caller put a ``timeout`` on a pool whose class raises when it
+    has no connection left. The class has no such argument, so the
+    reply pool is built without it and no connection is handed it.
+    """
+    connection: client.Redis = _caller_client(
+        _SmallPool,
+        max_connections=_SMALL_LIMIT * 4,
+    )
+    setattr(connection.connection_pool, 'timeout', _REUSE_BUDGET)  # noqa: B010
+    lock: redis.RedisLock = _reuse_lock(connection)
+
+    response_client: client.Redis = lock._get_response_client(connection)
+
+    assert response_client is not connection
+    reply_pool: typing.Any = response_client.connection_pool
+    assert reply_pool.max_connections == _SMALL_LIMIT * 4
+    assert not hasattr(reply_pool, 'timeout')
+    assert 'timeout' not in reply_pool.connection_kwargs
+    lock.release()
+
+
+@pytest.mark.parametrize(
+    ('pool_class', 'name', 'value'),
+    [
+        (_SmallPool, 'max_connections', _SMALL_LIMIT * 8),
+        (_SmallBlockingPool, 'max_connections', _SMALL_LIMIT * 8),
+        (_SmallBlockingPool, 'timeout', _REUSE_BUDGET),
+        (_SmallBlockingPool, 'queue_class', queue.Queue),
+    ],
+)
+def test_limit_changed_on_the_callers_pool_replaces_the_reply_pool(
+    pool_class: type[ConnectionPool],
+    name: str,
+    value: typing.Any,
+) -> None:
+    """A reply pool follows a limit the caller assigns to its pool later.
+
+    redis-py has no method to change the limit, the wait or the queue
+    class of a pool, so a caller that changes one assigns the
+    attribute. The next lock that needs a reply pool then gets a new
+    one built with the value the caller's pool has now. The replaced
+    pool is dropped as it is and not disconnected, and a lock that
+    already reads on it keeps it until its ``release``.
+    """
+    connection: client.Redis = _caller_client(
+        pool_class,
+        max_connections=_SMALL_LIMIT * 4,
+    )
+    first: redis.RedisLock = _reuse_lock(connection)
+    first_client: client.Redis = first._get_response_client(connection)
+    before: typing.Any = first_client.connection_pool
+    assert getattr(before, name) != value
+
+    setattr(connection.connection_pool, name, value)
+    second: redis.RedisLock = _reuse_lock(connection)
+    after: typing.Any = _reply_pool(second, connection)
+
+    assert after is not before
+    assert getattr(after, name) == value
+    assert _shared_reply_pool(connection) is after
+    assert _reply_pool(_reuse_lock(connection), connection) is after
+    assert before.disconnect_calls == []
+    assert first._get_response_client(connection) is first_client
+    first.release()
+    second.release()
