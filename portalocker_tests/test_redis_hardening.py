@@ -580,6 +580,39 @@ def test_silent_foreign_subscriber_is_reported_once_per_acquire(
     assert channel in warnings_[0].getMessage()
 
 
+# --- self-checks a test expects to pass -------------------------------------
+
+#: Seconds a self-check that a test expects to pass may take. A check
+#: has ``min(self_check_interval, unavailable_timeout)`` seconds for
+#: its echo, so a lock is given this for both. A check that passes
+#: returns when its echo arrives, and `_passes_a_self_check` starts it
+#: without waiting for the interval, so nothing waits this long while
+#: the tests pass.
+_CHECK_BUDGET: float = 5.0
+
+
+def _passes_a_self_check(lock: redis.RedisLock) -> bool:
+    """Have ``lock`` run a self-check now and report whether it passed.
+
+    The first check of a hold is due one interval into it, and a check
+    never has longer than the interval for its echo. A test that waits
+    for a check to come due can therefore only give it a short budget,
+    and a slow machine uses a short budget up: the check of a healthy
+    lock fails and the lock is lost. The locks of these tests have a
+    long interval instead, and the gate of the next check is opened
+    here by hand. The worker thread arms the gate again after a check
+    that passed and after no other, and a check that failed loses the
+    lock.
+    """
+    with lock._state_lock:
+        lock._next_self_check = 0.0
+    _wait_for(
+        lambda: lock._next_self_check > 0.0 or lock.lost,
+        _CHECK_BUDGET * 2,
+    )
+    return lock._next_self_check > 0.0 and not _lost(lock)
+
+
 # --- finding 10: self-check nonce ------------------------------------------
 
 
@@ -599,6 +632,10 @@ def test_self_check_rejects_forged_echo(
         channel,
         connection=redis_connection(),
         thread_sleep_time=0.01,
+        # A short budget on purpose: the test waits for a check to
+        # fail, and a check that fails waits its whole budget out. A
+        # slow machine cannot turn the test red through it, because a
+        # check that runs out of time loses the lock as well.
         unavailable_timeout=0.5,
         self_check_interval=0.1,
         on_lost=lost_calls.append,
@@ -823,14 +860,19 @@ def _forger(
 def test_self_check_survives_a_flood_of_foreign_nonces(
     redis_connection: ConnectionFactory,
 ) -> None:
-    """Pings with other nonces must not erase the check's own evidence."""
+    """Pings with other nonces must not erase the check's own evidence.
+
+    Five checks run one after the other while the flood goes on, each
+    started by the test, so that the flood and not the clock decides
+    how many pings with another nonce a check sees.
+    """
     channel: str = str(random.random())
     lock: redis.RedisLock = redis.RedisLock(
         channel,
         connection=redis_connection(),
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
-        self_check_interval=0.2,
+        unavailable_timeout=_CHECK_BUDGET,
+        self_check_interval=_CHECK_BUDGET,
         interrupt_on_lost=False,
     )
     noise: client.Redis = redis_connection()
@@ -856,8 +898,8 @@ def test_self_check_survives_a_flood_of_foreign_nonces(
     lock.acquire()
     try:
         thread.start()
-        time.sleep(1.0)
-        assert len(sent) > 20, 'the flood never ran'
+        assert _wait_for(lambda: len(sent) > 20), 'the flood never ran'
+        assert [_passes_a_self_check(lock) for _ in range(5)] == [True] * 5
         assert not lock.lost
         lock.ensure_held()
         worker: redis.PubSubWorkerThread | None = lock.thread
@@ -922,16 +964,18 @@ def test_self_check_survives_undecodable_frames_on_its_response_channel(
         channel,
         connection=redis_connection(),
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
-        self_check_interval=0.2,
+        unavailable_timeout=_CHECK_BUDGET,
+        self_check_interval=_CHECK_BUDGET,
         interrupt_on_lost=False,
     )
     lock.acquire()
+    # `_forger` sends its subscribe command before it returns, so the
+    # forger answers the pings of the checks below.
     thread, stop = _forger(
         redis_connection, channel, lambda _ping: b'\xff\xfe\xfd'
     )
     try:
-        time.sleep(0.7)
+        assert [_passes_a_self_check(lock) for _ in range(3)] == [True] * 3
         assert not lock.lost
         lock.ensure_held()
     finally:
@@ -1583,8 +1627,8 @@ def test_handler_override_without_super_passes_self_checks(
         channel,
         connection=decoding,
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
-        self_check_interval=0.1,
+        unavailable_timeout=_CHECK_BUDGET,
+        self_check_interval=_CHECK_BUDGET,
         interrupt_on_lost=False,
     )
     outcomes: list[str] = _shared._record_self_check_outcomes(
@@ -1598,7 +1642,7 @@ def test_handler_override_without_super_passes_self_checks(
     )
     holder.acquire()
     try:
-        assert _wait_for(lambda: len(outcomes) >= 3 or holder.lost)
+        assert [_passes_a_self_check(holder) for _ in range(3)] == [True] * 3
         assert outcomes[:3] == ['passed', 'passed', 'passed']
         assert not holder.lost
         holder.ensure_held()
@@ -1639,9 +1683,9 @@ def test_long_channel_passes_self_checks_and_a_fenced_acquire(
         'é' * 2000,
         connection=decoding,
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
+        unavailable_timeout=_CHECK_BUDGET,
         check_interval=0.01,
-        self_check_interval=0.1,
+        self_check_interval=_CHECK_BUDGET,
         fencing=True,
         interrupt_on_lost=False,
     )
@@ -1653,7 +1697,7 @@ def test_long_channel_passes_self_checks_and_a_fenced_acquire(
     lock.acquire(timeout=1)
     try:
         assert lock.fence_token == 1
-        assert _wait_for(lambda: len(outcomes) >= 3 or lock.lost)
+        assert [_passes_a_self_check(lock) for _ in range(3)] == [True] * 3
         assert outcomes[:3] == ['passed', 'passed', 'passed']
         assert not lock.lost
     finally:
@@ -2571,8 +2615,8 @@ def test_response_client_name_belongs_to_the_subclass(
         channel,
         connection=second,
         thread_sleep_time=0.01,
-        unavailable_timeout=0.5,
-        self_check_interval=0.1,
+        unavailable_timeout=_CHECK_BUDGET,
+        self_check_interval=_CHECK_BUDGET,
         interrupt_on_lost=False,
     )
     mine: _OwnObject | None = getattr(lock, 'mine', None)
@@ -2615,8 +2659,7 @@ def test_response_client_name_belongs_to_the_subclass(
         # Held: a self-check passes on a reply client of the library.
         holder.release()
         lock.acquire(timeout=1)
-        deadline: float = lock._next_self_check
-        assert _wait_for(lambda: lock._next_self_check > deadline or lock.lost)
+        assert _passes_a_self_check(lock)
         assert not lock.lost
         assert isinstance(
             redis._registered_response_client(lock), client.Redis
