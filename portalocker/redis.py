@@ -4741,18 +4741,6 @@ class RedisLock(utils.LockBase['RedisLock']):
             # Cancellation can arrive during subscription setup or while
             # an elected writer waits between attempts. Neither site is
             # covered by the probe's rollback.
-            #
-            # Every error that leaves from inside an attempt passes
-            # here, and none of them leaves a grant behind. A token
-            # drawn for a grant whose confirm then raised is the token
-            # of no hold, so it goes here, before the rollback and
-            # whatever that raises. `release` cannot do it: it keeps
-            # the token of a hold that was granted. An acquire that
-            # runs out of time needs none of this, because an attempt
-            # that fails without an error gives up its own token
-            # (`_abandon_failed_attempt`).
-            with self._state_lock:
-                self._fence_token = None
             self._roll_back_terminal_acquire_failure()
             raise
 
@@ -4891,7 +4879,24 @@ class RedisLock(utils.LockBase['RedisLock']):
             ):
                 return False
             self._draw_fence_token(connection)
-            if not self._confirm_fenced_grant(connection):
+            try:
+                confirmed: bool = self._confirm_fenced_grant(connection)
+            except BaseException:
+                # The confirm waits for a reply, and an error out of
+                # that wait would leave `acquire` with the token of a
+                # grant that did not happen. A confirm that is refused
+                # gives the token up through `_abandon_failed_attempt`
+                # below, and one that raises gives it up here, before
+                # the error reaches a rollback. The clear is around the
+                # confirm and no wider: the rollback is a `release`,
+                # which keeps the token of a hold that was granted, and
+                # an error from anywhere else between the draw and the
+                # grant leaves the token as it did before the confirm
+                # existed.
+                with self._state_lock:
+                    self._fence_token = None
+                raise
+            if not confirmed:
                 self._abandon_failed_attempt()
                 return False
         return self._confirm_or_abandon()
@@ -5074,13 +5079,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         survives a loss and a `release`, so bare
         ``acquire()``/``release()`` callers and forensic logging can
         still read which token the hold carried. The next `acquire`
-        resets it to `None`, and it stays `None` when that `acquire`
-        raises: a token drawn for a grant that was then not confirmed
-        is never shown. Only an `acquire` that is refused because the
-        lock is already active leaves the token, which is that of the
-        hold it left alone. With fencing enabled the lock is never
-        reported held without a token, because the token is drawn
-        before `_confirm_held` runs.
+        resets it to `None`. With fencing, the drawn token is readable
+        while the confirm of the grant waits, and the property is
+        `None` once `acquire` has raised out of that confirm. With
+        fencing enabled the lock is never reported held without a
+        token, because the token is drawn before `_confirm_held` runs.
 
         Shared holders never carry a token, ``fencing=True`` or not:
         shared grants coexist, so a per-grant monotonic token would

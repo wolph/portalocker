@@ -808,7 +808,7 @@ def test_fenced_grant_confirm_abandons_when_the_lock_leaves_acquiring(
     assert lock._confirm_fenced_grant(decoding) is False
 
 
-# --- no fencing token on a lock whose fenced acquire raised ----------------
+# --- the fencing token of a lock whose fenced acquire raised ---------------
 
 
 def _fenced_lock(channel: str, connection: client.Redis) -> redis.RedisLock:
@@ -945,7 +945,7 @@ def test_fenced_acquire_that_raises_out_of_its_confirm_leaves_no_token(
     error: BaseException,
     raised: type[BaseException],
 ) -> None:
-    """`fence_token` is `None` after a fenced ``acquire`` that raised.
+    """`fence_token` is `None` after a fenced grant's confirm raised.
 
     The token is drawn before the confirm of the grant, and the confirm
     waits for a reply, which 4.4.2 did not. An error that leaves
@@ -1028,15 +1028,86 @@ def test_fenced_acquire_whose_rollback_is_interrupted_leaves_no_token(
         lock.release()
 
 
+class _RaiseAtTheDraw(logging.Filter):
+    """Raise ``error`` at the debug record of the draw of a token."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error: BaseException = error
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if (
+            record.levelno == logging.DEBUG
+            and 'drew fence token' in record.getMessage()
+        ):
+            raise self.error
+        return True
+
+
+def test_fenced_acquire_that_raises_at_the_record_of_the_draw_keeps_its_token(
+    redis_connection: ConnectionFactory,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An error that leaves ``acquire`` before the confirm keeps the token.
+
+    The draw logs a debug record once the token is stored, before the
+    confirm of the grant starts, and 4.4.2 logs the same record at the
+    same place. A filter on the logger that raises at that record makes
+    the error leave ``acquire`` without a confirm. The lock is inactive
+    and the channel is free, and `fence_token` reads the token that was
+    drawn.
+
+    This is the behaviour of 4.4.2, kept on purpose: the confirm is the
+    one step between the draw and the grant that 4.4.2 does not have,
+    and the clear for an error out of it is the only clear that was
+    added. It is no promise that the token of such an ``acquire`` means
+    anything, because no grant carried it.
+    """
+    channel: str = str(random.random())
+    connection: client.Redis = redis_connection()
+    lock: redis.RedisLock = _fenced_lock(channel, connection)
+    error: RuntimeError = RuntimeError('the logging broke')
+    at_the_draw: _RaiseAtTheDraw = _RaiseAtTheDraw(error)
+    logger: logging.Logger = logging.getLogger('portalocker.redis')
+    logger.addFilter(at_the_draw)
+    try:
+        with (
+            caplog.at_level(logging.DEBUG, logger='portalocker.redis'),
+            pytest.raises(RuntimeError) as caught,
+        ):
+            lock.acquire(timeout=0)
+    finally:
+        logger.removeFilter(at_the_draw)
+
+    assert caught.value is error
+    assert lock.pubsub is None
+    assert lock.thread is None
+    assert not _lost(lock)
+    assert connection.pubsub_numsub(channel)[0][1] == 0
+    other: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=redis_connection(),
+        thread_sleep_time=0.01,
+    )
+    other.acquire(timeout=0)
+    other.release()
+    assert lock.fence_token == 1
+
+    lock.acquire(timeout=0)
+    try:
+        assert lock.fence_token == 2
+    finally:
+        lock.release()
+
+
 def test_acquire_refused_on_an_active_lock_keeps_the_token_of_its_hold(
     redis_connection: ConnectionFactory,
 ) -> None:
     """An ``acquire`` a held lock refuses starts no acquisition.
 
     It raises before anything of the hold is touched, so the lock is
-    still held and still reads the token of that hold. This is the one
-    ``acquire`` that raises and leaves a token, and the token is that
-    of a grant that did happen.
+    still held and still reads the token of that hold, which is the
+    token of a grant that did happen.
     """
     lock: redis.RedisLock = _fenced_lock(
         str(random.random()),
