@@ -111,7 +111,10 @@ from __future__ import annotations
 
 import _thread
 import contextlib
+import copy
+import copyreg
 import enum
+import functools
 import json
 import logging
 import os
@@ -122,6 +125,7 @@ import time
 import typing
 import uuid
 import warnings
+import weakref
 
 import redis.backoff
 import redis.client
@@ -159,6 +163,709 @@ REDIS_LOCK_PROTOCOL_VERSION = 1
 #: predecessor is collected in the same pass instead of after a full
 #: jittered drain interval (#145).
 _PROBE_REPLY_GRACE = 0.005
+#: Fixed part of the largest frame, in characters, the ping handler and
+#: the reply parser will try to decode. A protocol record is a few
+#: hundred bytes next to the channel name a ping carries inside its
+#: response channel, so a lock adds the length of its own JSON-escaped
+#: channel name to this allowance (see `RedisLock._max_frame_chars`).
+#: Anything beyond that sum is somebody else's traffic (or an attempt
+#: to make the decoder spend memory or stack) and is dropped unread.
+_MAX_FRAME_CHARS = 4096
+#: Frames one drain pass of `RedisLock._drain_probe_replies` reads past
+#: the expected subscriber count before giving the pass up. The pass
+#: keeps reading once the count is reached so a surplus reply already in
+#: flight is seen, but a flood of frames on the response channel must
+#: not keep it reading forever.
+_SURPLUS_DRAIN_FRAMES = 16
+#: Frames `RedisLock._await_self_check_frame` services from the held
+#: subscription per polling interval. One read per interval let a
+#: flood of pings on the channel queue the check's own ping behind the
+#: noise for longer than the deadline; draining the buffer keeps the
+#: handler current, and the cap keeps the response channel polled.
+_HELD_SERVICE_FRAMES = 64
+
+
+def _decode_frame(
+    raw_data: typing.Any,
+    max_chars: int = _MAX_FRAME_CHARS,
+) -> dict[str, typing.Any] | None:
+    """Decode one pubsub payload into a JSON object, or give up quietly.
+
+    The lock channel and every response channel are writable by any
+    client of the server, so a frame can be anything at all. Only a
+    string, or UTF-8 bytes from a client that does not decode responses
+    (redis-py's default, which the release accepted through
+    ``json.loads``), of at most ``max_chars`` characters or bytes
+    that decodes to a JSON object is accepted; everything else -
+    oversized payloads, bytes that are not UTF-8, invalid JSON, numbers
+    past the integer conversion limit, nesting deep enough to exhaust
+    the parser, non-object documents - yields `None`. Catching every
+    `Exception` is deliberate: the decoder raises plain `ValueError`,
+    `RecursionError` and `MemoryError` as well as `JSONDecodeError`,
+    and none of them may reach the worker's loss classifier.
+
+    Args:
+        raw_data: The payload exactly as received.
+        max_chars: The largest payload to decode, in characters or
+            bytes. A lock passes `RedisLock._max_frame_chars`, which
+            adds its own channel name to the fixed `_MAX_FRAME_CHARS`.
+
+    Returns:
+        The decoded object, or `None` when the frame is not a record.
+    """
+    if not isinstance(raw_data, (str, bytes, bytearray)):
+        return None
+    if len(raw_data) > max_chars:
+        return None
+    try:
+        data: typing.Any = json.loads(raw_data)
+    except Exception:  # noqa: BLE001 - every decoder failure is a non-record
+        return None
+    if not isinstance(data, dict):
+        return None
+    return typing.cast('dict[str, typing.Any]', data)
+
+
+def _read_frame(
+    pubsub: redis.client.PubSub,
+    timeout: float,
+    ignore_subscribe_messages: bool = False,
+) -> dict[str, typing.Any] | None:
+    """Read one pubsub frame with the typed shape the lock expects.
+
+    A thin wrapper around ``get_message``: redis-py does not annotate
+    it, and the two keyword shapes the lock uses are kept apart so test
+    doubles that only accept ``timeout`` keep working. Errors propagate.
+    A decode error on a strict connection is deliberately *not* caught
+    here: redis-py's pure-python parser stays in error after one
+    undecodable frame, so swallowing the exception would leave a reader
+    that never sees another frame while reporting the lock held. The
+    lock avoids the error instead, by reading replies through a client
+    that decodes with replacement (see `RedisLock._get_response_client`
+    and `RedisLock._make_subscription_client`).
+
+    Args:
+        pubsub: The subscription to read from.
+        timeout: Seconds the read may block.
+        ignore_subscribe_messages: Passed through to redis-py.
+
+    Returns:
+        The frame, or `None` when nothing arrived.
+    """
+    if ignore_subscribe_messages:
+        return typing.cast(
+            'dict[str, typing.Any] | None',
+            pubsub.get_message(
+                ignore_subscribe_messages=True,
+                timeout=timeout,
+            ),
+        )
+    return typing.cast(
+        'dict[str, typing.Any] | None',
+        pubsub.get_message(timeout=timeout),
+    )
+
+
+def _slot_names(cls: type) -> list[str]:
+    """Return every ``__slots__`` name of ``cls`` and its bases, mangled.
+
+    Mirrors what copyreg collects for pickling: the ``__dict__`` and
+    ``__weakref__`` pseudo slots are skipped and a private name is
+    mangled the way the class body stored it.
+    """
+    names: list[str] = []
+    for klass in cls.__mro__:
+        declared: typing.Any = klass.__dict__.get('__slots__')
+        if declared is None:
+            continue
+        if isinstance(declared, str):
+            declared = [declared]
+        for name in declared:
+            if name in ('__dict__', '__weakref__'):
+                continue
+            if name.startswith('__') and not name.endswith('__'):
+                stripped: str = klass.__name__.lstrip('_')
+                if stripped:
+                    name = f'_{stripped}{name}'
+            names.append(name)
+    return names
+
+
+def _slot_is_filled(instance: object, name: str) -> bool:
+    """Tell whether the slot ``name`` of ``instance`` holds a value.
+
+    The slot is read with the attribute lookup of ``object`` itself. An
+    empty slot raises `AttributeError` there, and nothing else is
+    asked. ``hasattr`` goes on to the ``__getattr__`` of the class,
+    which may answer with a default for the name, and such a default
+    says nothing about the slot.
+
+    Args:
+        instance: The object that has the slot.
+        name: The name the slot is stored under, see `_slot_names`.
+
+    Returns:
+        Whether the slot has a value.
+    """
+    try:
+        object.__getattribute__(instance, name)
+    except AttributeError:
+        return False
+    return True
+
+
+def _restore_copy_state(twin: typing.Any, state: typing.Any) -> None:
+    """Apply `RedisLock._copy_state` output the way ``copy`` would.
+
+    A state of `None` restores nothing and calls no ``__setstate__``,
+    which is how ``copy`` and ``pickle`` read a subclass's
+    ``__getstate__`` that returns `None`.
+
+    Without a ``__setstate__`` only a tuple of exactly two parts is
+    read as a (dictionary, slot values) pair, and a part that is `None`
+    is left alone: ``(None, slots)`` restores the slots and no
+    dictionary, ``(dictionary, None)`` the dictionary and no slots.
+    Every other state updates the instance dictionary.
+    """
+    if state is None:
+        return
+    setstate: typing.Any = getattr(twin, '__setstate__', None)
+    if callable(setstate):
+        setstate(state)
+        return
+    slots: dict[str, typing.Any] | None = None
+    two_parts: bool = (
+        isinstance(state, tuple)
+        and len(typing.cast('typing.Sized', state)) == 2
+    )
+    if two_parts:
+        state, slots = typing.cast('tuple[typing.Any, typing.Any]', state)
+    if state is not None:
+        vars(twin).update(state)
+    if slots is not None:
+        for name, value in slots.items():
+            setattr(twin, name, value)
+
+
+def _reduces_through_own_hook(cls: type) -> bool:
+    """Report whether ``cls`` replaced the default reduce path.
+
+    True for a class that defines ``__reduce_ex__`` or ``__reduce__``,
+    and for a class with a reducer registered in
+    ``copyreg.dispatch_table``. Those are the hooks ``copy.copy`` and
+    ``copy.deepcopy`` consult for a class without ``__copy__`` and
+    ``__deepcopy__``, which is what `RedisLock` was up to 4.4.2.
+    """
+    return cls in copyreg.dispatch_table or any(
+        getattr(cls, name) is not getattr(RedisLock, name)
+        for name in ('__reduce_ex__', '__reduce__')
+    )
+
+
+class _DefaultReducePathHook:
+    """A copy hook that steps aside for a class with its own reduce hook.
+
+    `RedisLock.__copy__` and `RedisLock.__deepcopy__` are wrapped in
+    this descriptor. For `RedisLock` itself and for a subclass on the
+    default reduce path it hands out the wrapped method, like a plain
+    function would. For a subclass that reduces through its own hook
+    (see `_reduces_through_own_hook`) the lookup raises
+    ``AttributeError``, so the ``copy`` module finds no ``__copy__`` and
+    no ``__deepcopy__`` on that class and falls back to the reduce hook
+    itself. That is the dispatch such a subclass got in 4.4.2, where
+    `RedisLock` had neither method: the hook builds the twin, for an
+    idle and for a held lock, and nothing is added to it afterwards.
+    """
+
+    def __init__(self, function: typing.Callable[..., typing.Any]) -> None:
+        self._function: typing.Callable[..., typing.Any] = function
+        self._name: str = ''
+        self.__doc__ = function.__doc__
+
+    def __set_name__(self, owner: type, name: str) -> None:
+        """Remember the method name for the ``AttributeError`` message."""
+        del owner
+        self._name = name
+
+    def __get__(self, instance: object | None, owner: type) -> typing.Any:
+        """Return the wrapped method, or hide it behind a reduce hook.
+
+        Args:
+            instance: The lock the attribute is read from, or `None`
+                for a read from the class.
+            owner: The class the attribute is read through.
+
+        Raises:
+            AttributeError: ``owner`` reduces through its own hook.
+        """
+        if _reduces_through_own_hook(owner):
+            raise AttributeError(
+                f'{owner.__name__!r} is copied through its own reduce '
+                f'hook and has no {self._name!r}'
+            )
+        function: typing.Any = self._function
+        return function.__get__(instance, owner)
+
+
+_CopyHook = typing.TypeVar(
+    '_CopyHook',
+    bound=typing.Callable[..., typing.Any],
+)
+
+
+def _default_reduce_path_only(function: _CopyHook) -> _CopyHook:
+    """Wrap a copy hook in `_DefaultReducePathHook`.
+
+    Typed as returning the method unchanged, so a type checker sees an
+    ordinary ``__copy__`` or ``__deepcopy__`` that a subclass can
+    override, while the class holds the descriptor at runtime.
+    """
+    return typing.cast('_CopyHook', _DefaultReducePathHook(function))
+
+
+#: The private response client of every lock that derived one, by the
+#: identity of the lock. It lives here and not on the lock, because a
+#: client holds thread locks and sockets, and a subclass that saves its
+#: instance dictionary (as it could in 4.4.2) must stay able to pickle
+#: and deep-copy that dictionary in every lock state. Nothing of it
+#: travels with a saved state this way, so a copied or unpickled lock
+#: starts without a response client and can never share one. Each entry
+#: pairs the client with a weak reference to its lock, see
+#: `_registered_response_client`. The library stores and clears an
+#: entry with `_register_response_client` and never by assigning to the
+#: lock, because an assignment runs a subclass's ``__setattr__``, which
+#: may put the value in the instance dictionary after all. It reads an
+#: entry with `_registered_response_client` and never through an
+#: attribute of the lock, because `RedisLock` defines no attribute for
+#: the client: 4.4.2 had none, and a subclass that keeps something of
+#: its own under the name ``_response_client`` (in a slot, a property,
+#: a class attribute or the instance dictionary) must find it untouched
+#: and must not have it taken for the library's client. Every read,
+#: write and removal is one dictionary operation on the lock's own key,
+#: so the registry needs no lock of its own (which a forked child would
+#: have to reinitialise). Deriving and closing one lock's client is
+#: still serialised by that lock's state lock, see
+#: `RedisLock._get_response_client`.
+_response_clients: dict[
+    int,
+    tuple[weakref.ReferenceType[RedisLock], redis.client.Redis],
+] = {}
+
+
+def _forget_response_client(
+    key: int,
+    reference: weakref.ReferenceType[RedisLock],
+) -> None:
+    """Drop the registry entry of a lock that was collected unreleased.
+
+    The weak reference callback of an entry in `_response_clients`.
+    `RedisLock.release` closes and removes the client of a lock that is
+    released, also when ``__del__`` calls it. This callback covers the
+    lock that never got that far, so that an entry cannot outlive its
+    lock and wait for a later lock at the same address. The client is
+    only dropped here: redis-py closes the sockets of a connection that
+    is garbage collected.
+
+    Args:
+        key: The identity the entry was stored under.
+        reference: The dead weak reference of that entry.
+    """
+    entry: (
+        tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
+    ) = _response_clients.get(key)
+    if entry is not None and entry[0] is reference:
+        _response_clients.pop(key, None)
+
+
+def _registered_response_client(lock: RedisLock) -> redis.client.Redis | None:
+    """Return the response client `_response_clients` holds for ``lock``.
+
+    An entry counts only while its weak reference still names this very
+    lock, so an entry found under a reused identity belongs to nobody.
+
+    Args:
+        lock: The lock to look up.
+
+    Returns:
+        The client, or `None` when ``lock`` has none.
+    """
+    entry: (
+        tuple[weakref.ReferenceType[RedisLock], redis.client.Redis] | None
+    ) = _response_clients.get(id(lock))
+    if entry is None or entry[0]() is not lock:
+        return None
+    return entry[1]
+
+
+def _register_response_client(
+    lock: RedisLock,
+    response_client: redis.client.Redis | None,
+) -> None:
+    """Store, replace or clear the response client of ``lock``.
+
+    Nothing is assigned on the lock, so no ``__setattr__`` of a subclass
+    runs and nothing lands in the instance dictionary.
+
+    Args:
+        lock: The lock the client belongs to.
+        response_client: The client to keep, or `None` to drop the
+            entry without closing anything.
+    """
+    key: int = id(lock)
+    if response_client is None:
+        _response_clients.pop(key, None)
+        return
+    _response_clients[key] = (
+        weakref.ref(
+            lock,
+            functools.partial(_forget_response_client, key),
+        ),
+        response_client,
+    )
+
+
+class _SharedResponsePool(typing.NamedTuple):
+    """The reply pool derived from the connection pool of one caller."""
+
+    #: The caller's pool, weakly, so that an entry found under a reused
+    #: identity is never taken for the entry of the pool that has it now.
+    owner: weakref.ReferenceType[redis.connection.ConnectionPool]
+    #: The connection arguments of the caller's pool at derivation, and
+    #: the limits of a pool that waits (see `_caller_pool_limits`).
+    kwargs: dict[str, typing.Any]
+    #: The pool the reply subscriptions take their connections from.
+    pool: redis.connection.ConnectionPool
+
+
+#: The reply pool of every connection pool a caller handed to a lock, by
+#: the identity of that pool. On 4.4.2 the replies were read on the
+#: caller's own pool, which builds a connection object once and keeps
+#: it, so only the first hold on a client paid for one. A reply pool per
+#: lock builds one for every hold, inside the deadline of its first
+#: self-check or of its fenced confirm, and redis-py's connection set-up
+#: gives the GIL away often enough to use that deadline up in a busy
+#: process. So the locks on one caller's pool share one reply pool, and
+#: each still has a response client of its own on top of it, see
+#: `_response_clients`. An idle connection in a reply pool has no
+#: socket, because a reply subscription disconnects its connection
+#: before it hands it back. An entry lives as long as the caller's pool
+#: and no longer than the collector needs to notice: the weak reference
+#: callback `_forget_response_pool` removes it once that pool has been
+#: collected, which on PyPy is a few collections after the pool became
+#: unreachable. An entry holds the caller's pool weakly, and strongly
+#: the caller's connection arguments, the limits of a pool that waits
+#: and the reply pool built from them. With the arguments redis-py and
+#: fakeredis give a client by themselves, none of these refers back to
+#: the caller's pool or client. A connection argument that does keeps
+#: the caller's pool alive through the entry, so the callback never
+#: runs and the entry, both pools and their connection objects stay for
+#: the life of the process. That is the case for an object of the
+#: caller's that holds its client or pool, and for a streaming
+#: credential provider of redis-py 8, which redis-py itself gives a
+#: listener that holds the pool.
+#: The key is the identity and not the pool, so that no ``__hash__`` or
+#: ``__eq__`` of a caller's pool class is ever called. As with
+#: `_response_clients`, every read, write and removal is one dictionary
+#: operation on the pool's own key, so the table needs no lock, which a
+#: forked child would have to reinitialise and a weak reference callback
+#: could wait for. Two locks that derive at the same moment therefore
+#: each read on the pool they derived, and the one stored last serves
+#: the locks after them. A lock that built its own connection has a
+#: reply pool of its own, as before.
+_response_pools: dict[int, _SharedResponsePool] = {}
+
+
+def _forget_response_pool(
+    key: int,
+    reference: weakref.ReferenceType[redis.connection.ConnectionPool],
+) -> None:
+    """Drop the entry of a caller's pool that was collected.
+
+    The weak reference callback of an entry in `_response_pools`, so
+    that an entry does not stay behind for good once the caller's pool
+    is gone. The interpreter runs it when it has collected that pool,
+    which on PyPy is some collections after the weak reference was
+    cleared. An entry that is still there when a later pool gets the
+    same address is not taken for that pool's (see
+    `_serves_caller_pool`). The reply pool is only dropped here: its
+    idle connections have no socket, and redis-py closes the socket of
+    a connection that is garbage collected.
+
+    Args:
+        key: The identity the entry was stored under.
+        reference: The dead weak reference of that entry.
+    """
+    entry: _SharedResponsePool | None = _response_pools.get(key)
+    if entry is not None and entry.owner is reference:
+        _response_pools.pop(key, None)
+
+
+def _serves_caller_pool(
+    entry: _SharedResponsePool,
+    owner: redis.connection.ConnectionPool,
+    kwargs: dict[str, typing.Any],
+) -> bool:
+    """Report whether ``entry`` is the reply pool ``owner`` needs now.
+
+    The connection arguments are compared by identity, value for value.
+    No ``__eq__`` of a caller's object is called that way, so a value
+    that compares unequal to itself or raises still counts as unchanged
+    for as long as it is the same object. redis-py changes the arguments
+    of a live pool itself (a new retry policy, a new address during
+    maintenance), and a reply pool derived before such a change would
+    connect with the old ones. The limits of a caller's pool that waits
+    are compared with them, in the same way, so a reply pool derived
+    before the caller assigned its pool another limit or another wait
+    does not go on serving that pool with the old one. A pool that
+    raises at its limit has none of its limits among them, so nothing
+    the caller assigns to one replaces its reply pool.
+
+    Args:
+        entry: The entry found under the identity of ``owner``.
+        owner: The caller's pool.
+        kwargs: The connection arguments of ``owner`` as they are now,
+            with the limits `_caller_pool_limits` returns for it.
+
+    Returns:
+        True when ``entry`` was derived from this very pool with these
+        very arguments and for the same pool and connection classes.
+    """
+    return (
+        entry.owner() is owner
+        and type(entry.pool) is type(owner)
+        and entry.pool.connection_class is owner.connection_class
+        and entry.kwargs.keys() == kwargs.keys()
+        and all(kwargs[key] is value for key, value in entry.kwargs.items())
+    )
+
+
+#: The arguments that size a redis-py pool that waits at its limit: how
+#: many connections it has, how long it waits for one, and the queue it
+#: waits on. Such a pool keeps each as an attribute of the same name.
+#: ``get_connection_kwargs`` holds the arguments of the connections
+#: only, so a reply pool built from those alone has what its class
+#: gives a pool whose caller named none of the three.
+_POOL_LIMITS: tuple[str, ...] = ('max_connections', 'timeout', 'queue_class')
+
+#: The limit of the reply pool of a caller's pool that raises at its
+#: limit: the value its ``max_connections`` attribute is set to once
+#: the pool is built (see `_derive_response_pool`). The number is far
+#: above the reply waits the threads of one process have open on one
+#: client at the same moment, so that no wait raises because of the
+#: others. It is finite because a pool class may build from the
+#: attribute after its constructor ran: a table with a slot per
+#: connection at its first connection, or a queue of that length in
+#: ``reset``, which redis-py calls again in a forked child. A list of
+#: this length takes half a megabyte and a queue of this length is
+#: filled in some tens of milliseconds. A reply wait beyond the limit
+#: gets what the pool class raises at its limit, which for the
+#: ``ConnectionPool`` of redis-py is ``MaxConnectionsError`` on
+#: redis-py 8 and a ``ConnectionError`` on redis-py 5. ``probe`` raises
+#: that error. On redis-py 8 so does every ``acquire`` that has a reply
+#: to wait for, because the lock retries no ``MaxConnectionsError``. On
+#: redis-py 5 such an ``acquire`` counts the plain ``ConnectionError``
+#: as a failed attempt, tries again within its timeout and raises
+#: ``AlreadyLocked`` when none of the attempts gets a connection. A
+#: self-check that gets the error reports the lock lost. An ``acquire``
+#: without fencing of a free channel reads no reply and is granted.
+_REPLY_POOL_LIMIT: int = 2**16
+
+
+def _waits_at_its_limit(pool: redis.connection.ConnectionPool) -> bool:
+    """Report whether ``pool`` waits for a connection when it has none left.
+
+    A pool of redis-py either raises at its limit or waits there, and
+    the one class of redis-py that waits is ``BlockingConnectionPool``.
+    A pool is told apart by its class and by nothing read from it: an
+    instance of ``BlockingConnectionPool`` or of a class derived from
+    it waits, and every other pool raises.
+
+    A pool whose class is taken for the wrong kind still gets a reply
+    pool of its own. A class that waits without deriving from
+    ``BlockingConnectionPool`` gets what a pool that raises gets: a
+    reply pool built from the connection arguments alone, with its
+    ``max_connections`` attribute set to `_REPLY_POOL_LIMIT`
+    afterwards. A class derived from ``BlockingConnectionPool`` that
+    raises gets what a pool that waits gets: the limits of the caller's
+    pool.
+    """
+    return isinstance(pool, redis.connection.BlockingConnectionPool)
+
+
+def _caller_pool_limits(
+    pool: redis.connection.ConnectionPool,
+) -> dict[str, typing.Any]:
+    """Return the limits of a caller's pool that waits, by argument name.
+
+    A pool that raises at its limit has none of the three read, because
+    its reply pool is built without them (see `_derive_response_pool`).
+    A limit of a pool that waits is left out when it cannot be read,
+    whether the pool has no such attribute or reading it raises, and a
+    limit left out is left to the class.
+    """
+    limits: dict[str, typing.Any] = {}
+    if _waits_at_its_limit(pool):
+        for name in _POOL_LIMITS:
+            with contextlib.suppress(Exception):
+                limits[name] = getattr(pool, name)
+    return limits
+
+
+def _takes_callers_limit(
+    name: str, value: typing.Any, own: typing.Any
+) -> bool:
+    """Report whether a reply pool that waits is built with a caller's limit.
+
+    The reply pool never has fewer connections than its class gives a
+    pool by itself, because that is what every reply pool had before
+    the caller's limit was looked at, and a caller that kept its own
+    pool small did not ask for fewer reply waits than that. It has more
+    when the caller's pool has more. The wait and the queue class are
+    the caller's whenever a pool can be built with them.
+
+    Args:
+        name: The limit, one of `_POOL_LIMITS`.
+        value: What the caller's pool has for it.
+        own: What the reply pool has for it when built without.
+
+    Returns:
+        True when the reply pool has to be built again with ``value``.
+    """
+    if value is own:
+        return False
+    if name == 'max_connections':
+        return isinstance(value, int) and value > own
+    if name == 'timeout':
+        return value is None or isinstance(value, (int, float))
+    return callable(value)
+
+
+def _derive_response_pool(
+    build: typing.Callable[..., redis.connection.ConnectionPool],
+    limits: dict[str, typing.Any],
+) -> redis.connection.ConnectionPool:
+    """Build the reply pool of a caller's pool.
+
+    The pool is built from the caller's connection arguments alone, and
+    what happens next depends on what its class does at its limit (see
+    `_waits_at_its_limit`).
+
+    A pool that raises at its limit gets a reply pool with a limit of
+    the library's own, `_REPLY_POOL_LIMIT`. The locks on one caller's
+    pool share the reply pool, and the confirm of a fenced grant holds
+    one of its connections while it waits. On 4.4.2 a fenced
+    ``acquire`` of a free channel read no reply at all, so more such
+    acquires at one moment than the reply pool has connections raise
+    out of ``acquire`` where 4.4.2 acquired them all. No limit read
+    from the caller's pool can be the right one for that, because the
+    caller sized its pool for its own commands, and neither can the one
+    of redis-py, whose own default differs between its releases and is
+    within reach of a herd in some of them. redis-py compares
+    ``max_connections`` with the number of connections a pool has built
+    every time it builds one, and reads the attribute at that moment.
+    So the attribute of the reply pool is set to `_REPLY_POOL_LIMIT`
+    once the pool is built, whatever its class gave it: more where the
+    class gives less, and less where the class gives more. The value is
+    not handed to the constructor, because a pool class of the caller's
+    may take its limit under another name and pass ``max_connections``
+    on itself.
+
+    The reply pool of a pool that waits at its limit takes no number of
+    the library's. It serves what the caller's pool was sized for
+    instead. On 4.4.2 the replies were read on the caller's own pool,
+    so as many reply waits were open at the same moment as that pool
+    had connections, and a wait beyond them lasted as long as the
+    caller's pool waits. The first build shows what the class gives by
+    itself, a number that differs between releases of redis-py, and the
+    pool is built a second time only when the caller's pool has more
+    connections than that, another wait or another queue class (see
+    `_takes_callers_limit`).
+
+    Whatever goes wrong after the first build keeps the pool of the
+    first build, with what its class gives by itself. That is an
+    attribute that cannot be assigned or read, a constructor that
+    raises for a limit, and a constructor that takes a limit for an
+    argument of its connections, whose first connection would then be
+    handed it. Either way the lock still reads its replies on a pool of
+    its own.
+
+    Args:
+        build: Builds a reply pool of the caller's pool class from the
+            caller's connection arguments, and takes limits by keyword.
+        limits: The limits of a caller's pool that waits, see
+            `_caller_pool_limits`.
+
+    Returns:
+        The reply pool.
+
+    Raises:
+        TypeError: Propagated from the first build, for a pool class
+            that rejects the arguments of the clone.
+    """
+    pool: redis.connection.ConnectionPool = build()
+    try:
+        if not _waits_at_its_limit(pool):
+            pool.max_connections = _REPLY_POOL_LIMIT
+            return pool
+        wanted: dict[str, typing.Any] = {
+            name: value
+            for name, value in limits.items()
+            if _takes_callers_limit(name, value, getattr(pool, name))
+        }
+        if not wanted:
+            return pool
+        sized: redis.connection.ConnectionPool = build(**wanted)
+        if any(name in sized.connection_kwargs for name in wanted):
+            return pool
+    except Exception:  # noqa: BLE001 - any failure keeps the first build
+        return pool
+    return sized
+
+
+def _shared_response_pool(
+    owner: redis.connection.ConnectionPool,
+    kwargs: dict[str, typing.Any],
+    derive: typing.Callable[[], redis.connection.ConnectionPool],
+) -> redis.connection.ConnectionPool | None:
+    """Return the reply pool the locks on ``owner`` share.
+
+    The pool is derived on the first call for ``owner`` and again when
+    the entry no longer serves it (see `_serves_caller_pool`). A
+    replaced pool is dropped as it is. Nothing is disconnected: a reply
+    subscription still reading on it keeps its connection and
+    disconnects it when it closes, an idle connection in it has no
+    socket, and ``disconnect`` of a ``BlockingConnectionPool`` of
+    redis-py 5.0 takes the connections in use as well.
+
+    Args:
+        owner: The caller's pool.
+        kwargs: The connection arguments of ``owner`` with the limits
+            `_caller_pool_limits` returns for it, used to tell whether
+            an existing entry still serves it.
+        derive: Builds a reply pool for ``owner``.
+
+    Returns:
+        The shared reply pool, or `None` for a pool that takes no weak
+        reference, which gets a reply pool per lock instead because
+        nothing could tell when its entry has to go.
+
+    Raises:
+        TypeError: Propagated from ``derive``, for a pool class that
+            rejects the arguments of the clone.
+    """
+    key: int = id(owner)
+    entry: _SharedResponsePool | None = _response_pools.get(key)
+    if entry is not None and _serves_caller_pool(entry, owner, kwargs):
+        return entry.pool
+    try:
+        reference: weakref.ReferenceType[redis.connection.ConnectionPool] = (
+            weakref.ref(owner, functools.partial(_forget_response_pool, key))
+        )
+    except TypeError:
+        return None
+    pool: redis.connection.ConnectionPool = derive()
+    _response_pools[key] = _SharedResponsePool(reference, kwargs, pool)
+    return pool
 
 
 def _keep_first_error(
@@ -280,8 +987,8 @@ def _optional_redis_errors(name: str) -> tuple[type[BaseException], ...]:
 #:   exhausted by the application itself; a tight retry loop does not
 #:   free the connections the application holds, and the subscription
 #:   would need one for the whole hold anyway. (The built-in derivation
-#:   builds a fresh, effectively unbounded pool, so from there this
-#:   cannot fire at all.)
+#:   builds a fresh pool for every subscription and takes one
+#:   connection from it, so from there this cannot fire at all.)
 #: - ``ExternalAuthProviderError`` (redis-py 8+): the credential
 #:   provider machinery failed, which is configuration, not weather.
 #:
@@ -590,9 +1297,10 @@ class PubSubWorkerThread(redis.client.PubSubWorkerThread):
         """
         while not self._stop_requested.is_set():
             try:
-                pubsub.get_message(
+                _read_frame(
+                    pubsub,
+                    self.sleep_time,
                     ignore_subscribe_messages=True,
-                    timeout=self.sleep_time,
                 )
                 if self._tick is not None:
                     self._tick(pubsub)
@@ -630,6 +1338,20 @@ class RedisLock(utils.LockBase['RedisLock']):
     silently revoke the *parent's* lock without the parent ever being
     told. A child that needs the lock must construct its own instance.
 
+    A note on copying: ``copy.copy`` and ``copy.deepcopy`` of an idle
+    lock return an independent idle lock with the same configuration
+    and its own `holder_id`, and raise ``TypeError`` for a lock that is
+    active (see `__copy__` and `__deepcopy__`). A deep copy copies the
+    configuration with it, so the twin shares no mutable value with the
+    original, only a connection the caller supplied. Pickling the base
+    class fails with pickle's own error (``TypeError``, or
+    ``pickle.PicklingError`` from protocols 0 and 1 on Python 3.10),
+    because its state holds thread locks. A subclass with its own
+    ``__getstate__`` and ``__setstate__`` decides what travels, for a
+    pickle and for a copy. A subclass with its own ``__reduce_ex__`` or
+    ``__reduce__`` is copied through that hook and nothing else, also
+    while it is held, because both copy methods step aside for it.
+
     Set `health_check_interval` when creating the Redis connection to help
     detect failures on idle connections. Health checks and socket timeouts
     do not provide a fixed detection bound for every network failure.
@@ -647,12 +1369,34 @@ class RedisLock(utils.LockBase['RedisLock']):
     would each count one subscriber and both take the uncontended fast
     path. Point every participant at the same standalone server.
 
+    The lock channel must be reserved for portalocker clients. Every
+    decision starts from ``PUBSUB NUMSUB``, which counts any subscriber
+    of the channel, and replies arrive on channels any client can
+    publish to, so a client that subscribes without answering pings
+    blocks every exclusive acquire for as long as it lives (the lock
+    logs a warning naming the channel when that happens, see
+    `_warn_foreign_subscribers`), and a client that publishes forged
+    records can keep every probe inconclusive. Give lower-trust users
+    Redis ACL channel permissions that exclude the lock channel and its
+    ``<channel>-*`` response channels (``resetchannels &<other>``), and
+    treat anybody who can publish on the channel as a lock participant.
+
+    With ``fencing=True`` every participant on a channel must also use
+    the same logical Redis database: pub/sub is database-agnostic, so
+    the channel is shared across databases, while the counter key is
+    not, so writers on different ``db`` numbers would share the lock but
+    draw tokens from different counters (see `fence_key`).
+
     Args:
         channel: the redis channel to use as locking key.
         connection: an optional redis connection if you already have one
             or if you need to specify the redis connection. A connection
             given here is never closed by the lock; one created by the
-            lock itself is closed on release.
+            lock itself is closed on release. Commands and pings go out
+            on it. The subscription that holds the lock and the replies
+            to probes and self-check pings are read on private clients
+            derived from its connection pool, not through its
+            ``pubsub()``.
         timeout: timeout when trying to acquire a lock
         check_interval: check interval while waiting
         fail_when_locked: Raise :exc:`~portalocker.exceptions.AlreadyLocked`
@@ -844,6 +1588,22 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
+    # The three attributes below did not exist in 4.4.2. Each has a class
+    # level default, so an instance that never ran this constructor (a
+    # subclass restoring a saved instance dictionary in `__setstate__`,
+    # as it could in 4.4.2) reads the idle value instead of raising
+    # `AttributeError` on the worker thread or in `release`. The private
+    # response client is newer than 4.4.2 as well and is no attribute of
+    # the lock at all, see `_response_clients`.
+    #: The nonce the liveness check in flight is waiting for, or `None`.
+    #: See `_await_own_echo`.
+    _expected_ping_nonce: str | None = None
+    #: The nonce `_on_channel_message` recorded when the ping of that
+    #: check arrived through the held subscription, or `None`.
+    _seen_ping_nonce: str | None = None
+    #: Whether this acquire already warned about a silent foreign
+    #: subscriber. See `_warn_foreign_subscribers`.
+    _foreign_subscribers_warned: bool = False
 
     DEFAULT_REDIS_KWARGS: typing.ClassVar[dict[str, typing.Any]] = dict(
         health_check_interval=10,
@@ -933,6 +1693,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         self.subscription_connection_factory = subscription_connection_factory
         self._subscription_client = None
         self._subscription_pid = None
+        # Not an assignment: the response client never passes through a
+        # subclass's ``__setattr__``, see `_register_response_client`.
+        _register_response_client(self, None)
         # Guarded by the base class's `_state_lock` (created in
         # `super().__init__` below) from the moment a worker thread can
         # exist; only the constructor may assign without holding it.
@@ -940,6 +1703,15 @@ class RedisLock(utils.LockBase['RedisLock']):
         self._lost_error = None
         self._next_self_check = 0.0
         self._fence_token = None
+        # The nonce the liveness check in flight is waiting for, and the
+        # nonce `_on_channel_message` recorded when that check's ping
+        # arrived through the held subscription. Every write and every
+        # comparison runs under `_state_lock`. The one read outside it
+        # is the gate at the top of `_on_channel_message`, which
+        # explains why that is safe. See `_await_own_echo`.
+        self._expected_ping_nonce = None
+        self._seen_ping_nonce = None
+        self._foreign_subscribers_warned = False
         # Guards every `mode` and `writer_elected` transition made once
         # a subscription can exist. Only the constructor runs strictly
         # before any worker thread, so only these two assignments above
@@ -959,6 +1731,220 @@ class RedisLock(utils.LockBase['RedisLock']):
             check_interval=check_interval,
             fail_when_locked=fail_when_locked,
         )
+
+    def _copy_state(self) -> typing.Any:
+        """Return this lock's state in the shape ``copy.copy`` uses.
+
+        A subclass's own ``__getstate__`` when it defines one, which is
+        what ``__reduce_ex__`` called before `__copy__` existed.
+        Otherwise the instance dictionary alone, or a (dictionary, slot
+        values) pair when a subclass declares ``__slots__``: the state
+        copyreg builds for protocol 2 and above, so a subclass's
+        ``__setstate__`` receives what it received before `__copy__`
+        existed.
+        """
+        getstate: typing.Any = getattr(type(self), '__getstate__', None)
+        if getstate is not None and getstate is not getattr(
+            object, '__getstate__', None
+        ):
+            own_getstate: typing.Any = getattr(self, '__getstate__')  # noqa: B009
+            return own_getstate()
+        state: dict[str, typing.Any] = dict(vars(self))
+        slots: dict[str, typing.Any] = {
+            name: getattr(self, name)
+            for name in _slot_names(type(self))
+            if hasattr(self, name)
+        }
+        if slots:
+            return state, slots
+        return state
+
+    def _refuse_copy_while_active(self) -> None:
+        """Raise for a copy of a lock that is acquiring, held or lost.
+
+        Mirrors the transfer guard of `~portalocker.utils.BoundedSemaphore`.
+        The default copy of an active lock made a twin that shared the
+        subscription, the worker thread and the holder identity, and the
+        twin's `release` or garbage collection then tore the original's
+        subscription down without the original ever learning it had lost
+        the lock.
+
+        Raises:
+            TypeError: This lock is active.
+        """
+        if self.pubsub is not None or self.thread is not None:
+            raise TypeError(
+                'cannot copy a RedisLock while it is active; release it '
+                'first or construct a new one'
+            )
+
+    def _detach_twin(self, twin: RedisLock) -> None:
+        """Turn a restored twin into an idle holder of its own.
+
+        Every per-holder value the restored state carried over is
+        replaced: the `holder_id`, the two Python locks, and whatever
+        described a subscription. Only names the twin already has are
+        touched, in its instance dictionary or in a slot the restored
+        state filled: a subclass that declares ``__slots__`` with one
+        of these names keeps the value there, and a twin that kept the
+        `holder_id` of the original in a slot was no holder of its own.
+        A subclass whose state hooks leave an attribute out gets a twin
+        without it, as it did before `__copy__` existed, instead of one
+        this method completed behind its back. That holds for a slot
+        too: one the restored state left empty stays empty, also when a
+        ``__getattr__`` of the class answers for the name, see
+        `_slot_is_filled`.
+
+        A connection the original created is the original's to close,
+        so the twin drops it. A connection the caller supplied stays
+        shared, and so does one the subclass's own ``__setstate__``
+        gave the twin.
+
+        Args:
+            twin: The lock `_restore_copy_state` just filled.
+        """
+        restored: dict[str, typing.Any] = vars(twin)
+        fresh: dict[str, typing.Any] = {
+            'holder_id': uuid.uuid4().hex,
+            'writer_elected': False,
+            'mode': (
+                RedisLockMode.SHARED
+                if self.flags == constants.LockFlags.SHARED
+                else RedisLockMode.PENDING
+            ),
+            'thread': None,
+            'pubsub': None,
+            '_subscription_client': None,
+            '_subscription_pid': None,
+            '_lock_state': _LockState.IDLE,
+            '_lost_error': None,
+            '_next_self_check': 0.0,
+            '_fence_token': None,
+            '_expected_ping_nonce': None,
+            '_seen_ping_nonce': None,
+            '_foreign_subscribers_warned': False,
+            '_state_lock': threading.RLock(),
+            '_mode_lock': threading.Lock(),
+        }
+        slots: frozenset[str] = frozenset(_slot_names(type(twin)))
+        for name, value in fresh.items():
+            if name in restored:
+                restored[name] = value
+            elif name in slots and _slot_is_filled(twin, name):
+                # Stored through the slot itself, past a subclass's
+                # ``__setattr__``, like the dictionary entries above.
+                object.__setattr__(twin, name, value)
+        if (
+            self.close_connection
+            and 'connection' in restored
+            and restored['connection'] is self.connection
+        ):
+            restored['connection'] = None
+        # The fork hook reads both Python locks of every registered
+        # lock, so a twin without them stays unregistered, as a lock
+        # restored without the constructor was in 4.4.2. The registry is
+        # a set, and a class that defines ``__eq__`` without
+        # ``__hash__`` cannot be put in one. Its twin stays unregistered
+        # as well, like every copy was in 4.4.2, instead of failing the
+        # copy on the `TypeError` of the hash.
+        if '_state_lock' in restored and '_mode_lock' in restored:
+            with contextlib.suppress(TypeError):
+                utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+
+    @_default_reduce_path_only
+    def __copy__(self) -> RedisLock:
+        """Return a fresh idle lock with the same configuration.
+
+        An idle lock copies into an independent lock with its own
+        `holder_id`, its own Python locks and no subscription, sharing a
+        caller-supplied connection and nothing else that belongs to one
+        holder. The state travels the way ``copy.copy`` moved it before
+        this method existed: through the subclass's own ``__getstate__``
+        and ``__setstate__`` when it has them, slot values included.
+
+        A subclass that defines ``__reduce_ex__`` or ``__reduce__`` does
+        not get this method at all. ``copy.copy`` goes through that hook
+        instead, for an idle and for a held lock, as it did in 4.4.2
+        (see `_DefaultReducePathHook`).
+
+        Returns:
+            A new, idle lock.
+
+        Raises:
+            TypeError: This lock is active (acquiring, held or lost),
+                see `_refuse_copy_while_active`.
+        """
+        self._refuse_copy_while_active()
+        twin: RedisLock = type(self).__new__(type(self))
+        _restore_copy_state(twin, self._copy_state())
+        self._detach_twin(twin)
+        return twin
+
+    @_default_reduce_path_only
+    def __deepcopy__(self, memo: dict[int, typing.Any]) -> RedisLock:
+        """Return a fresh idle lock with a deep copy of the configuration.
+
+        The state is collected like `__copy__` collects it and then
+        deep-copied with ``memo`` before it is restored, which is what
+        ``copy.deepcopy`` did for a subclass with its own state hooks
+        before this method existed. The twin therefore shares no mutable
+        value with the original, and an object the surrounding deep copy
+        already copied stays one object in the clone.
+
+        Three values cannot be deep-copied and are handed over as they
+        are: the connection and the two Python locks. `_detach_twin`
+        then gives the twin locks of its own and drops a connection the
+        original created, so only a caller-supplied connection ends up
+        shared. A subclass's own ``__copy__`` is never called.
+
+        Like `__copy__`, this method steps aside for a subclass with its
+        own ``__reduce_ex__`` or ``__reduce__``.
+
+        Args:
+            memo: The memo dictionary of the running deep copy.
+
+        Returns:
+            A new, idle lock.
+
+        Raises:
+            TypeError: This lock is active (acquiring, held or lost),
+                see `_refuse_copy_while_active`.
+        """
+        self._refuse_copy_while_active()
+        twin: RedisLock = type(self).__new__(type(self))
+        memo[id(self)] = twin
+        # Handed over by reference for the length of the state copy. An
+        # entry the surrounding deep copy made already wins, and the
+        # entries added here are removed again, so nothing outside this
+        # lock's state sees them.
+        seeded: list[int] = []
+        for name in ('connection', '_state_lock', '_mode_lock'):
+            value: typing.Any = vars(self).get(name)
+            if value is not None and id(value) not in memo:
+                memo[id(value)] = value
+                seeded.append(id(value))
+        try:
+            state: typing.Any = copy.deepcopy(self._copy_state(), memo)
+        finally:
+            for key in seeded:
+                del memo[key]
+        _restore_copy_state(twin, state)
+        self._detach_twin(twin)
+        return twin
+
+    def _after_fork_in_child(self) -> None:
+        """Become a distinct holder in a freshly forked child.
+
+        The parent's `holder_id` names the parent's subscription on the
+        wire (its connection name, its ping replies, its self-check
+        echoes). A child that kept it would satisfy the parent's
+        self-check and collapse into the parent in every probe, so the
+        child draws its own identity before it runs any Python code.
+        The inherited subscription, if any, still belongs to the parent
+        and is only dropped, never torn down, by the child (see
+        `_in_subscribing_process`).
+        """
+        self.holder_id = uuid.uuid4().hex
 
     def get_connection(self) -> redis.client.Redis:
         """Return the Redis connection, creating one on first use.
@@ -1010,19 +1996,104 @@ class RedisLock(utils.LockBase['RedisLock']):
         """Get the subscriber count for our channel."""
         return connection.pubsub_numsub(self.channel)[0][1]
 
+    def _max_frame_chars(self) -> int:
+        """Return the largest frame this lock will try to decode.
+
+        A ping carries its response channel, ``<channel>-<32 hex>``, and
+        ``json.dumps`` escapes it: a quote or a backslash costs two
+        characters, a control character or a non-ASCII character up to
+        six, and a character outside the Basic Multilingual Plane
+        twelve. A fixed bound therefore made the holder of a long
+        channel drop the honest pings of its own protocol, while 4.4.2
+        answered a channel of any length. The bound is the fixed
+        `_MAX_FRAME_CHARS` allowance plus the channel name as JSON
+        writes it, so no frame this lock or a peer on the same channel
+        publishes for the protocol can exceed it, and a frame far
+        beyond it is still dropped unread.
+
+        Computed from the live `channel` on every call instead of once
+        in the constructor, because a channel assigned afterwards, or a
+        subclass that restores its state without the constructor, must
+        get the bound of the channel it actually uses. The ``str()``
+        mirrors the f-string that builds the response channel, so the
+        bound never raises on the worker thread.
+
+        Returns:
+            The bound in characters or bytes, for `_decode_frame`.
+        """
+        return _MAX_FRAME_CHARS + len(json.dumps(str(self.channel)))
+
+    def _on_channel_message(self, message: dict[str, str]) -> None:
+        """Note a liveness check's ping, then run `channel_handler`.
+
+        This is the callback `_start_subscription` registers, so it
+        runs for every message the held subscription delivers, on
+        whichever thread reads that subscription. It does one thing of
+        its own before it hands the frame to the public hook: while a
+        self-check or a fenced-grant confirm of this lock is waiting
+        for its ping (see `_await_own_echo`), it records that ping's
+        nonce in `_seen_ping_nonce`. That record is the local evidence
+        `_is_own_probe_reply` requires, and no other client can create
+        it, because only a frame that arrived through the held
+        subscription reaches this method.
+
+        The evidence is gathered here and not in `channel_handler`
+        because that method is a public hook. A subclass may replace
+        it without calling ``super()``, as it could in 4.4.2, to
+        publish its own reply, and its lock must still pass the
+        self-check and win a fenced acquire.
+
+        Without a check in flight the frame is not decoded here at
+        all, so a lock without ``self_check_interval`` and without
+        ``fencing`` pays one attribute read per message. That read
+        takes no lock on purpose: `_state_lock` stays off the path
+        every ping answer takes, and a stale `None` cannot lose a
+        nonce, because `_await_own_echo` stores the expected nonce
+        before it publishes the ping that carries it.
+
+        Args:
+            message: A redis-py pubsub message from the lock channel.
+        """
+        if self._expected_ping_nonce is not None:
+            data: dict[str, typing.Any] | None = _decode_frame(
+                message.get('data'),
+                self._max_frame_chars(),
+            )
+            nonce: typing.Any = None if data is None else data.get('nonce')
+            if isinstance(nonce, str):
+                with self._state_lock:
+                    # Only the nonce a check of this lock is waiting
+                    # for is recorded: any client can publish pings
+                    # with nonces of its own, and letting those
+                    # overwrite the record would erase the evidence a
+                    # passing check already earned.
+                    if nonce == self._expected_ping_nonce:
+                        self._seen_ping_nonce = nonce
+        self.channel_handler(message)
+
     def channel_handler(self, message: dict[str, str]) -> None:
         """Answer a liveness ping with this holder's record.
 
-        Registered as the subscription callback in `_start_subscription`,
-        so it runs on the `PubSubWorkerThread` for every message
-        published to `channel`. Anything that is not a JSON object with a
-        non-empty ``response_channel`` string is ignored, which keeps
-        unrelated traffic on the channel harmless.
+        Called by `_on_channel_message`, the callback
+        `_start_subscription` registers, so it runs on the
+        `PubSubWorkerThread` for every message published to `channel`.
+        Anything that is not a JSON object with a non-empty
+        ``response_channel`` string is ignored, which keeps unrelated
+        traffic on the channel harmless.
+
+        This is a public hook. A subclass may wrap it or replace it
+        outright, as long as its replacement still publishes a record
+        with this lock's `holder_id` on the response channel a ping
+        names. Nothing the lock relies on for its own liveness checks
+        happens in here.
 
         The reply is published on the private response channel the prober
         asked for and carries `holder_id`, the *current* `mode`,
         `REDIS_LOCK_PROTOCOL_VERSION` and an ``elected`` boolean
-        mirroring `writer_elected`. Answering with the live mode rather
+        mirroring `writer_elected`. A ping that carries a string
+        ``nonce`` gets it echoed in the reply, which is how the pings of
+        a self-check and of a fenced-grant confirm are told apart from
+        ordinary probe pings on the wire. Answering with the live mode rather
         than a stored one is what makes the protocol truthful: a writer
         that is still `RedisLockMode.PENDING` says so, and a probe
         therefore learns the state as it was at the moment it asked. The
@@ -1054,24 +2125,19 @@ class RedisLock(utils.LockBase['RedisLock']):
         if message.get('type') != 'message':
             return
 
-        raw_data: str | None = message.get('data')
-        if not raw_data:
-            return
-
-        try:
-            data: typing.Any = json.loads(raw_data)
-        except (json.JSONDecodeError, TypeError):
+        data_dict: dict[str, typing.Any] | None = _decode_frame(
+            message.get('data'),
+            self._max_frame_chars(),
+        )
+        if data_dict is None:
             logger.debug('Invalid Redis lock message: %r', message)
             return
-        if not isinstance(data, dict):
-            return
-        data_dict: dict[str, typing.Any] = typing.cast(
-            'dict[str, typing.Any]',
-            data,
-        )
         response_channel: typing.Any = data_dict.get('response_channel')
         if not isinstance(response_channel, str) or not response_channel:
             return
+        # A self-check ping carries a nonce, echoed in the reply below.
+        # The local record of having seen it is `_on_channel_message`'s.
+        nonce: typing.Any = data_dict.get('nonce')
 
         connection: redis.client.Redis | None = self.connection
         if connection is None:
@@ -1094,17 +2160,15 @@ class RedisLock(utils.LockBase['RedisLock']):
             holder_id: str = self.holder_id
             mode: RedisLockMode = self.mode
             elected: bool = self.writer_elected
-        connection.publish(
-            response_channel,
-            json.dumps(
-                {
-                    'holder_id': holder_id,
-                    'mode': mode.value,
-                    'protocol': REDIS_LOCK_PROTOCOL_VERSION,
-                    'elected': elected,
-                }
-            ),
-        )
+        reply: dict[str, typing.Any] = {
+            'holder_id': holder_id,
+            'mode': mode.value,
+            'protocol': REDIS_LOCK_PROTOCOL_VERSION,
+            'elected': elected,
+        }
+        if isinstance(nonce, str):
+            reply['nonce'] = nonce
+        connection.publish(response_channel, json.dumps(reply))
 
     @property
     def client_name(self) -> str:
@@ -1326,6 +2390,12 @@ class RedisLock(utils.LockBase['RedisLock']):
                 client_name=self.client_name,
                 protocol=2,
                 decode_responses=True,
+                # A frame that is not UTF-8 would otherwise raise
+                # UnicodeDecodeError inside redis-py's read, on the
+                # worker thread, and be classified as a lost lock. With
+                # replacement it reaches `channel_handler`, which drops
+                # it like any other non-record.
+                encoding_errors='replace',
             )
             subscription_pool: redis.connection.ConnectionPool = type(pool)(
                 connection_class=pool.connection_class,
@@ -1342,6 +2412,165 @@ class RedisLock(utils.LockBase['RedisLock']):
                 'subscription_connection_factory to build one yourself',
             ) from error
         return redis.client.Redis(connection_pool=subscription_pool)
+
+    def _get_response_client(
+        self,
+        connection: redis.client.Redis,
+    ) -> redis.client.Redis:
+        """Return the client that probe and self-check replies are read on.
+
+        Every reply arrives on a response channel any client of the
+        server can publish to, and a strict command connection raises
+        ``UnicodeDecodeError`` from inside the read for a frame that is
+        not UTF-8; worse, redis-py's pure-python parser then stays in
+        error for every later read on that connection. The replies are
+        therefore read on a client derived from the command
+        connection's pool, exactly like `_make_subscription_client`
+        derives the subscription client, with ``decode_responses=True``
+        and ``encoding_errors='replace'`` so an undecodable frame
+        decodes to replacement characters and is dropped as a
+        non-record by the parser. The client is built once per lock,
+        shared by every probe and self-check, and closed by `release`.
+
+        The client is kept in `_response_clients` under this lock's
+        identity, and is read back with `_registered_response_client`
+        and stored with `_register_response_client`. The lock has no
+        attribute for it, as 4.4.2 had none, so the name
+        ``_response_client`` stays free for a subclass to use.
+
+        The pool under the client is another matter. For a connection
+        the caller supplied it is the one reply pool of the caller's
+        pool, shared by every lock on it and kept for as long as the
+        caller's pool lives, so that only the first hold on a client
+        builds a connection object for its replies (see
+        `_response_pools`). A lock that built its own connection, and a
+        caller's pool that takes no weak reference, get a reply pool of
+        their own that goes with the client.
+
+        What a reply pool serves depends on what the caller's pool does
+        at its limit. For a pool that raises there, a ``ConnectionPool``
+        that is no ``BlockingConnectionPool``, the reply pool has the
+        limit of the library (`_REPLY_POOL_LIMIT`), which is far above
+        the reply waits one process has open at the same moment, so no
+        reply wait raises because of the others. For a pool that waits
+        there, the reply pool has the wait and the queue class of the
+        caller's pool, and as many connections as the larger of two
+        limits: the caller's, and the one its class gives a pool by
+        itself. So such a pool serves the reply waits it was sized for,
+        as it did when 4.4.2 read the replies on that pool itself (see
+        `_derive_response_pool`).
+
+        A pool the derivation cannot clone (an exotic pool class, a
+        cluster-style client without a pool) falls back to the command
+        connection itself, which is what portalocker 4.4.2 read replies
+        on, so such a setup loses nothing it had.
+
+        Args:
+            connection: The command connection to derive from.
+
+        Returns:
+            The tolerant response client, or ``connection`` when none
+            could be derived.
+        """
+        with self._state_lock:
+            registered: redis.client.Redis | None = (
+                _registered_response_client(self)
+            )
+            if registered is not None:
+                return registered
+        own_connection: bool = self.close_connection
+        shared_pool: redis.connection.ConnectionPool | None = None
+        try:
+            pool: redis.connection.ConnectionPool = connection.connection_pool
+            caller_kwargs: dict[str, typing.Any] = {
+                key: value
+                for key, value in typing.cast(
+                    'dict[str, typing.Any]',
+                    connection.get_connection_kwargs(),
+                ).items()
+                if 'maint' not in key and key != 'connection_class'
+            }
+            limits: dict[str, typing.Any] = _caller_pool_limits(pool)
+            derive: typing.Callable[[], redis.connection.ConnectionPool] = (
+                functools.partial(
+                    _derive_response_pool,
+                    functools.partial(
+                        type(pool),
+                        connection_class=pool.connection_class,
+                        **{
+                            **caller_kwargs,
+                            'decode_responses': True,
+                            'encoding_errors': 'replace',
+                            'protocol': 2,
+                        },
+                    ),
+                    limits,
+                )
+            )
+            if not own_connection:
+                shared_pool = _shared_response_pool(
+                    pool,
+                    {**limits, **caller_kwargs},
+                    derive,
+                )
+            response_pool: redis.connection.ConnectionPool = (
+                derive() if shared_pool is None else shared_pool
+            )
+        except (TypeError, AttributeError):
+            return connection
+        response_client: redis.client.Redis = redis.client.Redis(
+            connection_pool=response_pool,
+        )
+        with self._state_lock:
+            existing: redis.client.Redis | None = _registered_response_client(
+                self
+            )
+            if existing is None:
+                _register_response_client(self, response_client)
+                return response_client
+        # Another thread derived one first, so keep that one. A pool of
+        # this lock's own is unused and goes with the client, the pool
+        # the locks on a caller's connection share is left alone.
+        response_client.close()
+        if shared_pool is None:
+            response_pool.disconnect()
+        return existing
+
+    def _close_response_client(
+        self,
+        first_error: Exception | None,
+    ) -> Exception | None:
+        """Close the response client, folding failures like the rest.
+
+        The pool of the client is deliberately not disconnected. Its
+        only connections are those of reply subscriptions, and each of
+        them is disconnected by the ``close`` of its own subscription,
+        in the ``finally`` of `_collect_lock_holders` and
+        `_await_own_echo`. A connection still in use at this point
+        therefore belongs to a probe in flight on another thread, of
+        this lock object or of another lock on the same caller's pool,
+        which reads its replies on the same pool (see
+        `_response_pools`). Disconnecting the pool took that connection
+        away under its read: the replies to the ping were lost, and the
+        read raised whatever the connection class raises on a closed
+        socket, out of ``probe`` or ``acquire``. On 4.4.2 the replies
+        were read on a connection of the caller's own pool, which a
+        ``release`` on another thread left alone. Such a probe now
+        finishes on the client it started with and closes its own
+        connection, and the next probe of this lock derives a new
+        client.
+        """
+        with self._state_lock:
+            response_client: redis.client.Redis | None = (
+                _registered_response_client(self)
+            )
+            _register_response_client(self, None)
+        if response_client is not None:
+            try:
+                response_client.close()
+            except Exception as error:
+                first_error = _keep_first_error(first_error, error)
+        return first_error
 
     def _start_subscription(
         self,
@@ -1363,8 +2592,9 @@ class RedisLock(utils.LockBase['RedisLock']):
            ``CLIENT LIST``, and a zero-reconnect retry policy so a
            revoked subscription dies loudly instead of resurrecting
            itself. The command connection is left completely alone.
-        2. The subscription is registered with `channel_handler` as its
-           callback, so pings are answered from now on.
+        2. The subscription is registered with `_on_channel_message` as
+           its callback, which hands every frame to `channel_handler`,
+           so pings are answered from now on.
         3. The server's subscribe confirmation is drained here, on the
            calling thread, before the worker thread exists (see
            `_wait_for_subscribe_confirmation`). Processing it proves the
@@ -1428,7 +2658,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         pubsub: redis.client.PubSub = self._get_pubsub(subscription_client)
         self.pubsub = pubsub
         try:
-            pubsub.subscribe(**{self.channel: self.channel_handler})
+            pubsub.subscribe(**{self.channel: self._on_channel_message})
             self._wait_for_subscribe_confirmation(pubsub)
             # A daemon thread so an unreleased lock can never block
             # interpreter exit; losing the connection releases the lock by
@@ -1481,7 +2711,8 @@ class RedisLock(utils.LockBase['RedisLock']):
         the server confirms it.
 
         A ping that arrives while draining is not lost: ``get_message``
-        dispatches it to `channel_handler` and returns `None`, so the
+        dispatches it to the registered callback, and through it to
+        `channel_handler`, and returns `None`, so the
         loop keeps waiting for the confirmation frame while the ping is
         answered as usual.
 
@@ -1503,9 +2734,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         first: bool = True
         while first or time.monotonic() < deadline:
             first = False
-            confirmation: dict[str, typing.Any] | None = typing.cast(
-                'dict[str, typing.Any] | None',
-                pubsub.get_message(timeout=check_interval),
+            confirmation: dict[str, typing.Any] | None = _read_frame(
+                pubsub,
+                check_interval,
             )
             if confirmation and confirmation.get('type') == 'subscribe':
                 return
@@ -1754,14 +2985,73 @@ class RedisLock(utils.LockBase['RedisLock']):
             typing.cast('float', self.self_check_interval),
             self.unavailable_timeout,
         )
+        if self._await_own_echo(
+            self.get_connection(),
+            budget,
+            held_pubsub,
+            _LockState.HELD,
+        ):
+            return
+        raise RedisLockSelfCheckError(
+            f'Redis lock {self.holder_id} did not receive its own '
+            f'self-check reply on channel {self.channel!r} within '
+            f'{budget} seconds'
+        )
+
+    def _await_own_echo(
+        self,
+        connection: redis.client.Redis,
+        budget: float,
+        held_pubsub: redis.client.PubSub | None,
+        expected_state: _LockState,
+    ) -> bool:
+        """Ping the channel and wait for this holder's own echo.
+
+        The shared loop of the self-check and the fenced-grant confirm:
+        subscribe a private response channel, confirm it, publish a
+        ping carrying a fresh nonce, and wait for a reply carrying this
+        lock's `holder_id` *after that nonce was read through the held
+        subscription*. The reply frame itself proves nothing, since any
+        client can publish one carrying this lock's public `holder_id`.
+        The proof is the nonce `_on_channel_message` recorded locally
+        when the ping reached the held subscription, which no other
+        client can set (see `_is_own_probe_reply`). The reply does not
+        have to repeat the nonce, so the reply of a subclass that
+        replaced `channel_handler` counts like the built-in one.
+
+        Args:
+            connection: The command connection to publish on and to
+                build the response subscription from.
+            budget: Seconds the whole exchange may take, confirmation
+                included.
+            held_pubsub: The held subscription to service every
+                polling interval when this runs on the worker thread
+                (the self-check), or `None` when the worker's own read
+                loop is servicing it (the fenced-grant confirm on the
+                acquiring thread).
+            expected_state: The lifecycle state the lock must stay in
+                for the wait to make sense.
+
+        Returns:
+            True when the echo arrived in time, False when the budget
+            ran out first.
+
+        Raises:
+            _SelfCheckAbandoned: The lock left ``expected_state``.
+        """
         deadline: float = time.monotonic() + budget
         poll: float = min(self.thread_sleep_time, budget / 10)
-        connection: redis.client.Redis = self.get_connection()
+        nonce: str = uuid.uuid4().hex
+        with self._state_lock:
+            self._expected_ping_nonce = nonce
+            self._seen_ping_nonce = None
         response_channel: str = f'{self.channel}-{uuid.uuid4().hex}'
-        response_pubsub: redis.client.PubSub = self._get_pubsub(connection)
+        response_pubsub: redis.client.PubSub = self._get_pubsub(
+            self._get_response_client(connection),
+        )
         try:
             response_pubsub.subscribe(response_channel)
-            if self._await_self_check_frame(
+            if not self._await_self_check_frame(
                 response_pubsub,
                 held_pubsub,
                 deadline,
@@ -1772,114 +3062,140 @@ class RedisLock(utils.LockBase['RedisLock']):
                 # listener (the same discipline as
                 # `_collect_lock_holders`).
                 lambda frame: frame.get('type') == 'subscribe',
+                expected_state,
             ):
-                connection.publish(
-                    self.channel,
-                    json.dumps(
-                        {
-                            'message': 'ping',
-                            'response_channel': response_channel,
-                        }
-                    ),
-                )
-                if self._await_self_check_frame(
-                    response_pubsub,
-                    held_pubsub,
-                    deadline,
-                    poll,
-                    self._is_own_probe_reply,
-                ):
-                    return
-            raise RedisLockSelfCheckError(
-                f'Redis lock {self.holder_id} did not receive its own '
-                f'self-check reply on channel {self.channel!r} within '
-                f'{budget} seconds'
+                return False
+            connection.publish(
+                self.channel,
+                json.dumps(
+                    {
+                        'message': 'ping',
+                        'response_channel': response_channel,
+                        'nonce': nonce,
+                    }
+                ),
+            )
+            return self._await_self_check_frame(
+                response_pubsub,
+                held_pubsub,
+                deadline,
+                poll,
+                lambda frame: self._is_own_probe_reply(frame, nonce),
+                expected_state,
             )
         finally:
+            with self._state_lock:
+                self._expected_ping_nonce = None
             response_pubsub.close()
 
     def _await_self_check_frame(
         self,
         response_pubsub: redis.client.PubSub,
-        held_pubsub: redis.client.PubSub,
+        held_pubsub: redis.client.PubSub | None,
         deadline: float,
         poll: float,
         predicate: typing.Callable[[dict[str, typing.Any]], bool],
+        expected_state: _LockState = _LockState.HELD,
     ) -> bool:
         """Wait for a response-channel frame matching ``predicate``.
 
         Each polling interval drains every buffered response frame and
-        then services the held subscription with one non-blocking
-        read. The servicing is what makes the self-check sound rather
-        than self-defeating: this method runs on the worker thread,
-        whose ordinary read loop is paused for the duration, and the
-        check's own ping arrives through exactly that held
-        subscription - without the read here, `channel_handler` would
-        never see the ping and every check would time out. Other
-        probers' pings keep being answered through the same read.
+        then, when ``held_pubsub`` is given, services the held
+        subscription with one non-blocking read. The servicing is what
+        makes the self-check sound rather than self-defeating: it runs
+        on the worker thread, whose ordinary read loop is paused for
+        the duration, and the check's own ping arrives through exactly
+        that held subscription - without the read here,
+        `channel_handler` would never see the ping and every check
+        would time out. Other probers' pings keep being answered
+        through the same read. The fenced-grant confirm runs on the
+        acquiring thread while the worker's read loop is live and
+        passes `None`.
 
         Args:
             response_pubsub: The check's own response subscription.
             held_pubsub: The held subscription to service every
-                interval.
+                interval, or `None` when another thread services it.
             deadline: Monotonic instant at which the wait gives up.
             poll: Seconds each response read may block, pacing the
                 loop.
             predicate: Decides whether a frame is the one awaited.
+            expected_state: The state the lock must remain in.
 
         Returns:
             True when a matching frame arrived, False when the
             deadline passed first.
 
         Raises:
-            _SelfCheckAbandoned: The lock left `_LockState.HELD`,
-                which a concurrent `release` does before it stops the
-                worker. The check is moot then and must declare
-                neither success nor loss.
+            _SelfCheckAbandoned: The lock left ``expected_state``, which
+                a concurrent `release` does before it stops the worker.
+                The wait is moot then and must declare neither success
+                nor loss.
         """
         while time.monotonic() < deadline:
             with self._state_lock:
-                if self._lock_state is not _LockState.HELD:
+                if self._lock_state is not expected_state:
                     raise _SelfCheckAbandoned
-            frame: dict[str, typing.Any] | None = typing.cast(
-                'dict[str, typing.Any] | None',
-                response_pubsub.get_message(timeout=poll),
+            frame: dict[str, typing.Any] | None = _read_frame(
+                response_pubsub,
+                poll,
             )
             while frame is not None:
                 if predicate(frame):
                     return True
-                frame = typing.cast(
-                    'dict[str, typing.Any] | None',
-                    response_pubsub.get_message(timeout=0),
-                )
-            held_pubsub.get_message(
-                ignore_subscribe_messages=True,
-                timeout=0,
-            )
+                frame = _read_frame(response_pubsub, 0)
+            if held_pubsub is not None:
+                for _ in range(_HELD_SERVICE_FRAMES):
+                    if (
+                        _read_frame(
+                            held_pubsub,
+                            0,
+                            ignore_subscribe_messages=True,
+                        )
+                        is None
+                    ):
+                        break
         return False
 
-    def _is_own_probe_reply(self, frame: dict[str, typing.Any]) -> bool:
-        """Report whether ``frame`` carries this holder's own record.
+    def _is_own_probe_reply(
+        self,
+        frame: dict[str, typing.Any],
+        nonce: str,
+    ) -> bool:
+        """Report whether ``frame`` is this holder's echo of ``nonce``.
 
         A self-check ping is an ordinary probe ping, so every holder
-        on the channel answers it, and only the echo of this lock's
-        own `channel_handler` proves the delivery path. Foreign replies
-        parse to their own ids, and a frame that does not parse as a
-        protocol record at all parses to a synthetic ``legacy-<n>``
-        id, which can never equal a uuid4 hex `holder_id`, so both are
-        ignored by the caller.
+        on the channel answers it, and only this lock's own echo
+        proves the delivery path. The frame alone cannot prove that:
+        `holder_id` is public (it is in the connection name and in
+        every reply), so any client can publish a record carrying it.
+        What no other client can do is make `_on_channel_message`
+        record the ping's nonce in `_seen_ping_nonce`, which only
+        happens when the ping arrived through the held subscription.
+        Both are required: a frame carrying this holder's id, and the
+        local record of exactly this nonce. The frame is not searched
+        for the nonce, because the record a subclass publishes from its
+        own `channel_handler` has the 4.4.2 shape and carries none.
+        Foreign replies parse to their own ids, and a frame that does
+        not parse as a protocol record parses to a synthetic
+        ``legacy-<n>`` id, which can never equal a uuid4 hex
+        `holder_id`.
 
         Args:
             frame: A pubsub frame from the response channel.
+            nonce: The nonce the ping in flight carried.
 
         Returns:
-            True when the frame is this holder's reply.
+            True when the frame is this holder's reply to that ping.
         """
         holder: RedisLockHolder = self._parse_lock_response(
             frame.get('data'),
             0,
         )
-        return holder.holder_id == self.holder_id
+        if holder.holder_id != self.holder_id:
+            return False
+        with self._state_lock:
+            return self._seen_ping_nonce == nonce
 
     def _confirm_held(self) -> bool:
         """Promote a won acquisition to `_LockState.HELD`, or refuse.
@@ -2142,8 +3458,11 @@ class RedisLock(utils.LockBase['RedisLock']):
             The parsed holder, or a legacy exclusive holder when the
             reply could not be interpreted.
         """
-        try:
-            data: typing.Any = json.loads(raw_data)
+        data: dict[str, typing.Any] | None = _decode_frame(
+            raw_data,
+            self._max_frame_chars(),
+        )
+        if data is not None:
             holder_id: typing.Any = data.get('holder_id')
             mode: typing.Any = data.get('mode')
             protocol: typing.Any = data.get('protocol')
@@ -2151,6 +3470,7 @@ class RedisLock(utils.LockBase['RedisLock']):
                 protocol == REDIS_LOCK_PROTOCOL_VERSION
                 and isinstance(holder_id, str)
                 and isinstance(mode, str)
+                and mode in RedisLockMode._value2member_map_
             ):
                 elected_value: typing.Any = data.get('elected')
                 elected: bool | None = (
@@ -2161,8 +3481,6 @@ class RedisLock(utils.LockBase['RedisLock']):
                     mode=RedisLockMode(mode),
                     elected=elected,
                 )
-        except (AttributeError, TypeError, ValueError):
-            pass
 
         return RedisLockHolder(
             holder_id=f'legacy-{legacy_index}',
@@ -2174,7 +3492,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         self,
         connection: redis.client.Redis,
         responding_holders: typing.Iterable[RedisLockHolder],
-    ) -> None:
+    ) -> int:
         """Kill the connections of holders that did not answer the ping.
 
         Called only when a probe collected fewer replies than there are
@@ -2214,7 +3532,13 @@ class RedisLock(utils.LockBase['RedisLock']):
             responding_holders: The holders that did answer this probe.
                 Anything named like a holder of this channel but absent
                 from this list is considered crashed.
+
+        Returns:
+            How many connections were killed. Zero means the silent
+            subscriber is not named like a holder at all, which the
+            caller reports (see `_warn_foreign_subscribers`).
         """
+        killed: int = 0
         holders: list[RedisLockHolder] = list(responding_holders)
         responding_holder_ids: set[str] = {
             holder.holder_id for holder in holders if not holder.legacy
@@ -2243,6 +3567,40 @@ class RedisLock(utils.LockBase['RedisLock']):
                     client_,
                 )
                 connection.client_kill_filter(client_.get('id'))
+                killed += 1
+        return killed
+
+    def _warn_foreign_subscribers(self, unidentified: int) -> None:
+        """Report, once per acquire, subscribers nobody can account for.
+
+        A probe that stays short of ``PUBSUB NUMSUB`` while the reaper
+        finds nothing named like a holder means something outside the
+        protocol is subscribed to the lock channel: a plain SUBSCRIBE
+        from any client of the server is enough, and it blocks every
+        exclusive acquire for as long as it lives, because the count can
+        never be matched and no connection can be attributed to it. The
+        lock cannot fix that - the fix is a channel reserved for
+        portalocker clients, enforced with Redis ACL channel permissions
+        - but it can say so instead of retrying in silence until the
+        timeout ends in a bare ``AlreadyLocked``.
+
+        Args:
+            unidentified: How many counted subscribers neither answered
+                nor matched a holder name.
+        """
+        with self._state_lock:
+            if self._foreign_subscribers_warned:
+                return
+            self._foreign_subscribers_warned = True
+        logger.warning(
+            'Redis lock %s on channel %r is blocked by %d unidentified '
+            'subscriber(s) that neither answer pings nor carry a holder '
+            'name; reserve the channel for portalocker clients (Redis '
+            'ACL channel permissions) or the lock stays unavailable',
+            self.holder_id,
+            self.channel,
+            unidentified,
+        )
 
     def _drain_probe_replies(
         self,
@@ -2250,7 +3608,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         holders: dict[str, RedisLockHolder],
         expected_subscribers: int,
         check_interval: float,
-    ) -> None:
+    ) -> bool:
         """Read every buffered reply within one polling interval.
 
         Reading a single message per interval would cap the throughput
@@ -2278,13 +3636,36 @@ class RedisLock(utils.LockBase['RedisLock']):
             check_interval: Seconds the first read may wait for a reply.
                 Also caps the grace poll, so a zero interval keeps the
                 drain strictly non-blocking after the first read.
+
+        Returns:
+            False when the replies cannot be trusted and the probe must
+            be reported inconclusive, True otherwise. Every reply is
+            published on a response channel any client of the server
+            can write to, so the reply set is checked for the two
+            shapes a forger produces and an honest channel never does:
+            two different records for one holder id (including a record
+            claiming this lock's own id that does not match its own
+            state), and more distinct protocol ids than ``PUBSUB
+            NUMSUB`` counted. Because of the latter, draining does not
+            stop the moment the count is reached: the buffer is emptied
+            and one grace poll is spent so a surplus reply already in
+            flight is seen rather than left unread.
         """
         grace: float = min(_PROBE_REPLY_GRACE, check_interval)
-        message: dict[str, typing.Any] | None = typing.cast(
-            'dict[str, typing.Any] | None',
-            pubsub.get_message(timeout=check_interval),
+        trusted: bool = True
+        frames: int = 0
+        message: dict[str, typing.Any] | None = _read_frame(
+            pubsub,
+            check_interval,
         )
         while message is not None:
+            frames += 1
+            if frames > expected_subscribers + _SURPLUS_DRAIN_FRAMES:
+                # A flood (duplicates, noise) must not pin this pass,
+                # and it must not be decided from either: whatever a
+                # flood is hiding behind the cap was never read.
+                trusted = False
+                break
             if message.get('type') == 'message':
                 legacy_index: int = sum(
                     holder.legacy for holder in holders.values()
@@ -2293,21 +3674,53 @@ class RedisLock(utils.LockBase['RedisLock']):
                     message.get('data'),
                     legacy_index,
                 )
+                if not self._reply_is_consistent(holders, holder_record):
+                    trusted = False
                 holders[holder_record.holder_id] = holder_record
-                if len(holders) >= expected_subscribers:
-                    return
-            message = typing.cast(
-                'dict[str, typing.Any] | None',
-                pubsub.get_message(timeout=0),
-            )
+                distinct: int = sum(
+                    not holder.legacy for holder in holders.values()
+                )
+                if distinct > expected_subscribers:
+                    trusted = False
+            message = _read_frame(pubsub, 0)
             if message is None and grace > 0:
                 # The buffer is empty but the next reply may be in
                 # flight, and one short real wait collects it in this
                 # pass.
-                message = typing.cast(
-                    'dict[str, typing.Any] | None',
-                    pubsub.get_message(timeout=grace),
-                )
+                message = _read_frame(pubsub, grace)
+        return trusted
+
+    def _reply_is_consistent(
+        self,
+        holders: dict[str, RedisLockHolder],
+        record: RedisLockHolder,
+    ) -> bool:
+        """Report whether ``record`` agrees with what this probe knows.
+
+        A record for this lock's own id must match this lock's own
+        current mode and election, which only this lock's handler can
+        report. A second record for any other id must repeat the first
+        one exactly: a holder answers one ping once, and a retransmit
+        carries the same content, while a different mode or election
+        for the same id is either a forgery or a holder that changed
+        state mid-probe, and neither is a basis for a decision.
+
+        Args:
+            holders: The records collected so far, by holder id.
+            record: The record just parsed.
+
+        Returns:
+            True when the record is consistent, False otherwise.
+        """
+        if record.legacy:
+            return True
+        if record.holder_id == self.holder_id:
+            with self._mode_lock:
+                own_mode: RedisLockMode = self.mode
+                own_elected: bool = self.writer_elected
+            return record.mode is own_mode and record.elected == own_elected
+        previous: RedisLockHolder | None = holders.get(record.holder_id)
+        return previous is None or previous == record
 
     def _collect_lock_holders(
         self,
@@ -2417,14 +3830,16 @@ class RedisLock(utils.LockBase['RedisLock']):
         """
         response_channel: str = f'{self.channel}-{uuid.uuid4().hex}'
         check_interval: float = min(self.thread_sleep_time, timeout / 10)
-        pubsub: redis.client.PubSub = self._get_pubsub(connection)
+        pubsub: redis.client.PubSub = self._get_pubsub(
+            self._get_response_client(connection),
+        )
         holders: dict[str, RedisLockHolder] = {}
         try:
             pubsub.subscribe(response_channel)
             for _ in self._timeout_generator(timeout, check_interval):
-                confirmation: dict[str, typing.Any] | None = typing.cast(
-                    'dict[str, typing.Any] | None',
-                    pubsub.get_message(timeout=check_interval),
+                confirmation: dict[str, typing.Any] | None = _read_frame(
+                    pubsub,
+                    check_interval,
                 )
                 if confirmation and confirmation.get('type') == 'subscribe':
                     break
@@ -2448,12 +3863,16 @@ class RedisLock(utils.LockBase['RedisLock']):
             )
 
             for _ in self._timeout_generator(timeout, check_interval):
-                self._drain_probe_replies(
+                if not self._drain_probe_replies(
                     pubsub,
                     holders,
                     expected_subscribers,
                     check_interval,
-                )
+                ):
+                    # Forged or conflicting replies: nothing in this
+                    # reply set can be attributed, so it decides
+                    # nothing (and reaps nobody).
+                    return None
                 if len(holders) >= expected_subscribers:
                     break
                 # Somebody joined or left while the replies were coming
@@ -2471,26 +3890,62 @@ class RedisLock(utils.LockBase['RedisLock']):
                 ):
                     return None
 
-            current_subscribers: int = self._get_subscriber_count(connection)
-            logger.debug(
-                'Redis lock %s probe expected=%d received=%d current=%d',
-                self.holder_id,
+            return self._conclude_probe(
+                connection,
+                holders,
                 expected_subscribers,
-                len(holders),
-                current_subscribers,
+                reap,
             )
-            if current_subscribers != expected_subscribers:
-                return None
-            if len(holders) < expected_subscribers:
-                if reap:
-                    self._kill_unavailable_locks(
-                        connection,
-                        holders.values(),
-                    )
-                return None
-            return list(holders.values())
         finally:
             pubsub.close()
+
+    def _conclude_probe(
+        self,
+        connection: redis.client.Redis,
+        holders: dict[str, RedisLockHolder],
+        expected_subscribers: int,
+        reap: bool,
+    ) -> list[RedisLockHolder] | None:
+        """Turn a finished reply collection into a probe result.
+
+        The second half of the count bracket and the short-probe arm of
+        `_collect_lock_holders`: a count that moved is churn (case 2), a
+        reply set short of the count is case 3 and, when ``reap`` is
+        set, kills the holders that stayed silent. A short probe that
+        reaps nothing is reported through `_warn_foreign_subscribers`,
+        since nothing on this side can ever make it conclusive.
+
+        Args:
+            connection: The connection to recount and reap on.
+            holders: The replies collected, by holder id.
+            expected_subscribers: The count the probe was built on.
+            reap: Whether silent holders may be killed.
+
+        Returns:
+            The holders, or `None` when the probe was inconclusive.
+        """
+        current_subscribers: int = self._get_subscriber_count(connection)
+        logger.debug(
+            'Redis lock %s probe expected=%d received=%d current=%d',
+            self.holder_id,
+            expected_subscribers,
+            len(holders),
+            current_subscribers,
+        )
+        if current_subscribers != expected_subscribers:
+            return None
+        if len(holders) < expected_subscribers:
+            if reap:
+                killed: int = self._kill_unavailable_locks(
+                    connection,
+                    holders.values(),
+                )
+                if killed == 0:
+                    self._warn_foreign_subscribers(
+                        expected_subscribers - len(holders),
+                    )
+            return None
+        return list(holders.values())
 
     def _holders_are_compatible(
         self,
@@ -3262,6 +4717,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             # token. The token of the grant this acquire produces is
             # drawn in `_draw_fence_token`.
             self._fence_token = None
+            self._foreign_subscribers_warned = False
         if self.flags == constants.LockFlags.EXCLUSIVE:
             with self._mode_lock:
                 self.mode = RedisLockMode.PENDING
@@ -3423,7 +4879,78 @@ class RedisLock(utils.LockBase['RedisLock']):
             ):
                 return False
             self._draw_fence_token(connection)
+            try:
+                confirmed: bool = self._confirm_fenced_grant(connection)
+            except BaseException:
+                # The confirm waits for a reply, and an error out of
+                # that wait would leave `acquire` with the token of a
+                # grant that did not happen. A confirm that is refused
+                # gives the token up through `_abandon_failed_attempt`
+                # below, and one that raises gives it up here, before
+                # the error reaches a rollback. The clear is around the
+                # confirm and no wider: the rollback is a `release`,
+                # which keeps the token of a hold that was granted, and
+                # an error from anywhere else between the draw and the
+                # grant leaves the token as it did before the confirm
+                # existed.
+                with self._state_lock:
+                    self._fence_token = None
+                raise
+            if not confirmed:
+                self._abandon_failed_attempt()
+                return False
         return self._confirm_or_abandon()
+
+    def _confirm_fenced_grant(self, connection: redis.client.Redis) -> bool:
+        """Prove the subscription outlived the token draw, or give up.
+
+        Runs right after `_draw_fence_token` and only with fencing
+        enabled. The ``INCR`` runs on the command connection, so by
+        itself it says nothing about whether this holder's subscription
+        - the lock - was still alive at the server when the token was
+        drawn: a subscription that died in the window between the
+        confirm probe and the ``INCR`` would hand a stale holder a
+        token newer than the writer that replaced it. Redis executes
+        one connection's commands in order, so an echo of a ping
+        published on that same connection *after* the ``INCR``,
+        delivered back through the held subscription, proves the
+        subscription existed when the ``INCR`` ran, and any writer that
+        acquired after it died necessarily drew a later token.
+
+        The wait is bounded by `unavailable_timeout`, the protocol's
+        bound on how long a healthy holder may take to answer a ping.
+        A holder whose subscription is already gone gets no echo and
+        abandons the attempt; the token it burned is a harmless gap in
+        the counter, as `_draw_fence_token` documents.
+
+        Args:
+            connection: The command connection the token was drawn on.
+
+        Returns:
+            True when the grant is confirmed live, False when the
+            attempt must be abandoned.
+        """
+        if not self.fencing:
+            return True
+        try:
+            echoed: bool = self._await_own_echo(
+                connection,
+                self.unavailable_timeout,
+                None,
+                _LockState.ACQUIRING,
+            )
+        except _SelfCheckAbandoned:
+            return False
+        if not echoed:
+            logger.warning(
+                'Redis lock %s drew fence token %r on channel %r but its '
+                'subscription did not echo afterwards, abandoning the '
+                'attempt',
+                self.holder_id,
+                self.fence_token,
+                self.channel,
+            )
+        return echoed
 
     def _try_subscribe(self, connection: redis.client.Redis) -> bool:
         """Subscribe for one attempt, absorbing transient failures.
@@ -3525,6 +5052,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         remembers a token from it any more, because a reset counter
         hands out tokens that stale resources would consider current.
 
+        The key lives in the logical database the command connection
+        selected, while the channel itself is shared across databases,
+        so every fencing writer on a channel must use the same ``db``
+        or their tokens come from different counters.
+
         Returns:
             ``<channel>-fence``.
 
@@ -3547,9 +5079,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         survives a loss and a `release`, so bare
         ``acquire()``/``release()`` callers and forensic logging can
         still read which token the hold carried. The next `acquire`
-        resets it to `None`. With fencing enabled the lock is never
-        reported held without a token, because the token is drawn
-        before `_confirm_held` runs.
+        resets it to `None`. With fencing, the drawn token is readable
+        while the confirm of the grant waits, and the property is
+        `None` once `acquire` has raised out of that confirm. With
+        fencing enabled the lock is never reported held without a
+        token, because the token is drawn before `_confirm_held` runs.
 
         Shared holders never carry a token, ``fencing=True`` or not:
         shared grants coexist, so a per-grant monotonic token would
@@ -3647,6 +5181,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         When this lock currently holds the channel its own record is
         part of the answer, since its keep-alive worker answers the ping
         like any other holder's.
+
+        The answers are read on a private client the lock derives from
+        the connection's pool (see `_get_response_client`), not through
+        ``pubsub()`` of the connection itself as in 4.4.2, so a wrapper
+        or test double around that method does not see them. A
+        connection whose pool cannot be cloned is read directly.
 
         Args:
             timeout: Seconds to wait for the holders to answer,
@@ -4071,6 +5611,11 @@ class RedisLock(utils.LockBase['RedisLock']):
             self._unsubscribe()
         except Exception as error:
             first_error = error
+        if same_process:
+            first_error = self._close_response_client(first_error)
+        else:
+            with self._state_lock:
+                _register_response_client(self, None)
 
         # Only close connections we created ourselves; caller-supplied ones
         # are left untouched. Clear it even when closing fails so a later

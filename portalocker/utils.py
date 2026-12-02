@@ -50,6 +50,7 @@ import logging
 import os
 import pathlib
 import random
+import stat
 import tempfile
 import threading
 import time
@@ -147,6 +148,70 @@ def _annotate_preserved_payload(error: BaseException, temp_name: str) -> None:
 _TEMP_NAME_ATTEMPTS: int = 10000
 
 
+#: Errno for "the name no longer refers to the file we wrote": a
+#: temporary entry that was swapped under `open_atomic` before or during
+#: publication. ``ESTALE`` where the platform defines it, ``EIO``
+#: otherwise. Deliberately never ``EEXIST``, so the error cannot be
+#: mistaken for the destination existing.
+_STALE_ERRNO: int = getattr(errno, 'ESTALE', errno.EIO)
+
+#: Bytes `PidFileLock._read_pid` reads at most. A 64-bit ``pid_max`` is
+#: twenty digits; anything longer is junk, and the bound keeps a device
+#: or a huge file planted at the pid path from being read in full.
+_PID_FILE_READ_LIMIT: int = 64
+
+
+def _read_regular_file_bounded(filename: str, limit: int) -> bytes:
+    """Read at most ``limit + 1`` bytes from the regular file at ``filename``.
+
+    The open does not block on a FIFO (``O_NONBLOCK``) and the
+    descriptor is checked to be a regular file before anything is read,
+    so a FIFO or a device at the path reads as unreadable instead of
+    hanging or streaming. A symlink is followed, as a plain open follows
+    it, and the check then applies to what the link points at. Each flag
+    is looked up with ``getattr`` so Windows, which lacks them, keeps
+    its plain open.
+
+    Args:
+        filename: The path to read.
+        limit: The number of bytes the caller is prepared to accept.
+            One more byte is read so the caller can tell a file that is
+            exactly ``limit`` bytes long from a longer one.
+
+    Returns:
+        The leading bytes of the file, at most ``limit + 1`` of them.
+
+    Raises:
+        OSError: The open failed, or the path is not a regular file
+            (``EINVAL``).
+    """
+    flags: int = (
+        os.O_RDONLY
+        | getattr(os, 'O_NONBLOCK', 0)
+        | getattr(os, 'O_CLOEXEC', 0)
+        | getattr(os, 'O_BINARY', 0)
+    )
+    fd: int = os.open(filename, flags)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(
+                errno.EINVAL,
+                f'{filename!r} is not a regular file',
+                filename,
+            )
+        chunks: list[bytes] = []
+        remaining: int = limit + 1
+        while remaining > 0:
+            chunk: bytes = os.read(fd, remaining)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b''.join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _open_exclusive_temp(
     path: pathlib.Path,
     binary: bool,
@@ -214,8 +279,81 @@ def _open_exclusive_temp(
     )
 
 
-def _publish_exclusive(temp_name: str, path: pathlib.Path) -> None:
-    """Publish ``temp_name`` at ``path``, refusing an existing target.
+def _is_written_inode(entry: os.stat_result, written: os.stat_result) -> bool:
+    """Report whether ``entry`` is the regular file ``written`` describes."""
+    return stat.S_ISREG(entry.st_mode) and os.path.samestat(entry, written)
+
+
+def _require_written_inode(
+    name: str,
+    written: os.stat_result,
+    destination: pathlib.Path,
+) -> None:
+    """Refuse to go on when ``name`` no longer names the written inode.
+
+    Args:
+        name: The temporary path about to be published by name.
+        written: The identity of the inode `open_atomic` wrote.
+        destination: The path ``name`` is about to be published at.
+
+    Raises:
+        FileNotFoundError: ``name`` is missing. The publication
+            primitive raised this error itself before the identity
+            check ran in front of it, with ``filename`` set to ``name``
+            and ``filename2`` to the destination, and it still carries
+            both.
+        OSError: ``name`` is not a regular file or names a different
+            inode. Raised with ``ESTALE``, never as `FileExistsError`,
+            so it cannot be mistaken for the destination existing.
+    """
+    try:
+        entry: os.stat_result = os.lstat(name)
+    except FileNotFoundError as error:
+        # `os.link` and `os.rename` name both of their paths, and a
+        # caller reads the destination from ``filename2``.
+        error.filename2 = str(destination)
+        raise
+    if not _is_written_inode(entry, written):
+        raise OSError(
+            _STALE_ERRNO,
+            f'temporary file {name!r} was replaced before publication',
+        )
+
+
+def _link_written_inode(
+    temp_name: str,
+    path: pathlib.Path,
+    written: os.stat_result,
+) -> None:  # pragma: not-posix
+    """Hard link the written inode at ``path`` without trusting a name.
+
+    The temporary name is verified immediately before the link and the
+    freshly created destination entry is verified immediately after,
+    which narrows the window to the link call itself and never
+    publishes a swapped entry: a destination that does not carry the
+    written identity is unlinked again before the error is raised.
+    Linking straight from the open descriptor through ``/proc/self/fd``
+    would close that window on Linux, but ``os.link`` only follows that
+    magic link on some Python versions, so every platform publishes by
+    name.
+    """
+    _require_written_inode(temp_name, written, path)
+    os.link(temp_name, path)
+    if not _is_written_inode(os.lstat(path), written):
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        raise OSError(
+            _STALE_ERRNO,
+            f'temporary file {temp_name!r} was replaced during publication',
+        )
+
+
+def _publish_exclusive(
+    temp_name: str,
+    path: pathlib.Path,
+    written: os.stat_result,
+) -> None:
+    """Publish the written inode at ``path``, refusing an existing target.
 
     Windows renames, which refuses an existing destination on its own.
     POSIX hard links, and on filesystems that cannot hard link (errno in
@@ -223,34 +361,63 @@ def _publish_exclusive(temp_name: str, path: pathlib.Path) -> None:
     rename. The fallback keeps the content atomic but cannot reliably
     refuse concurrent publishers. See the `open_atomic` docstring.
 
+    Every by-name step verifies that ``temp_name`` still names the inode
+    `open_atomic` wrote (``written``) immediately before it runs, and
+    that the destination carries that identity immediately after, so an
+    entry another writer planted at the temporary name is never
+    published. ``EPERM`` from the link is only treated as "no hard link
+    support" while the temporary name still names the written inode;
+    on Linux ``fs.protected_hardlinks`` reports a swapped inode with
+    the same errno.
+
     Args:
         temp_name: The written and synchronized temporary file.
         path: The destination. Its directory already exists.
+        written: The identity of the written inode. On Windows every
+            descriptor on it is closed by the time this runs, since the
+            rename refuses an open file. On POSIX `open_atomic` keeps one
+            open so the inode cannot be freed and its number reused.
 
     Raises:
         FileExistsError: The destination exists, either reported by the
             platform primitive or found by the fallback's check.
-        OSError: The publication primitive failed for another reason.
+        OSError: The publication primitive failed for another reason,
+            or ``temp_name`` no longer named the written inode.
     """
     if os.name == 'nt':  # pragma: not-nt
+        _require_written_inode(temp_name, written, path)
         os.rename(temp_name, path)
-    else:  # pragma: not-posix
-        try:
-            os.link(temp_name, path)
-        except OSError as link_error:
-            if link_error.errno not in _HARD_LINK_FALLBACK_ERRNOS:
-                raise
-            # No hard link support here (exFAT, some SMB/NFS/FUSE): fall
-            # back to check-then-rename. `lexists` instead of `exists` so
-            # a dangling symlink destination is refused the way the hard
-            # link refuses it, rather than silently replaced.
-            if os.path.lexists(path):
-                raise FileExistsError(
-                    errno.EEXIST,
-                    os.strerror(errno.EEXIST),
-                    str(path),
-                ) from link_error
-            os.rename(temp_name, path)
+        return
+    try:  # pragma: not-posix
+        _link_written_inode(temp_name, path, written)
+    except OSError as link_error:  # pragma: not-posix
+        if link_error.errno not in _HARD_LINK_FALLBACK_ERRNOS:
+            raise
+        # No hard link support here (exFAT, some SMB/NFS/FUSE): fall
+        # back to check-then-rename. `lexists` instead of `exists` so
+        # a dangling symlink destination is refused the way the hard
+        # link refuses it, rather than silently replaced. The identity
+        # check first: a swapped source also fails the link with EPERM
+        # under fs.protected_hardlinks, and must not be renamed.
+        _require_written_inode(temp_name, written, path)
+        if os.path.lexists(path):
+            raise FileExistsError(
+                errno.EEXIST,
+                os.strerror(errno.EEXIST),
+                str(path),
+            ) from link_error
+        os.rename(temp_name, path)
+        if not _is_written_inode(os.lstat(path), written):
+            # The entry now at the destination is the swapped one this
+            # rename moved there, so removing it is undoing this
+            # publication, not touching anybody else's file.
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+            raise OSError(
+                _STALE_ERRNO,
+                f'temporary file {temp_name!r} was replaced during '
+                'publication',
+            ) from link_error
 
 
 @contextlib.contextmanager
@@ -262,7 +429,8 @@ def open_atomic(
 
     The destination must not exist when entering or publishing the context.
     A destination that exists on entry raises :class:`FileExistsError`
-    straight away. If another actor creates it while the context is open,
+    straight away, and so does a symlink at the destination that leads
+    nowhere. If another actor creates it while the context is open,
     publication raises :class:`FileExistsError` as well and leaves that
     destination untouched.
 
@@ -290,8 +458,18 @@ def open_atomic(
     given it: the temporary file is created with mode ``0o666``, so the
     kernel applies the process umask at creation time and the
     process-wide umask itself is never touched. A body that closes the
-    handle itself is fine: the file is synchronized through a fresh
-    descriptor instead.
+    handle itself is fine: the file is synchronized through a second
+    descriptor that stays open until publication.
+
+    The body has to write through the handle, or to the temporary file
+    in place through its name. What gets published is the file the
+    handle was opened on, not whatever sits at ``fh.name`` once the body
+    is done. A body that replaces the temporary name itself, with
+    ``os.replace(source, fh.name)``, ``shutil.move`` or a tool that
+    saves through a rename of its own, is refused at publication with
+    ``OSError(ESTALE)``. Nothing is published in that case, and the
+    replacement stays at the temporary name, which the error names. Up
+    to 4.4.2 such a replacement was published as the destination.
 
     Relative destinations are anchored when entering the context, so a
     working-directory change in the body does not redirect publication
@@ -331,7 +509,11 @@ def open_atomic(
 
     path = path.absolute()
 
-    if path.exists():
+    # `exists` follows a symlink, so a link that leads nowhere reads as
+    # a free name. The link occupies the name all the same and the
+    # publication refuses it, after the body ran and with the payload
+    # kept, so it is refused here like any other existing destination.
+    if path.exists() or path.is_symlink():
         raise FileExistsError(
             errno.EEXIST,
             os.strerror(errno.EEXIST),
@@ -342,37 +524,58 @@ def open_atomic(
     path.parent.mkdir(parents=True, exist_ok=True)
 
     temp_fh, temp_name = _open_exclusive_temp(path, binary)
+    # The written inode is pinned by its identity and, on POSIX, by a
+    # private duplicate of the descriptor that stays open until the
+    # publication is done: an inode with an open descriptor cannot be
+    # freed, so its number cannot be reused by a file another writer
+    # plants at the temporary name to pass the identity check. Every
+    # later step is checked against that identity rather than trusting
+    # whatever the temporary name resolves to by then, because the
+    # directory is shared with other writers by this function's own
+    # threat model. The duplicate also synchronizes the payload when
+    # the body closed the handle. Windows refuses to rename an open
+    # file, so there it is closed right before publication.
+    written: os.stat_result = os.fstat(temp_fh.fileno())
+    sync_fd: int = os.dup(temp_fh.fileno())
     try:
-        with temp_fh:
-            yield temp_fh
-            if temp_fh.closed:
-                # The body closed the handle itself, so reopen briefly to
-                # keep the payload synchronized before publication.
-                sync_fd: int = os.open(temp_name, os.O_RDWR)
-                try:
-                    os.fsync(sync_fd)
-                finally:
-                    os.close(sync_fd)
-            else:
-                temp_fh.flush()
-                os.fsync(temp_fh.fileno())
-    except BaseException:
-        # The caller's body (or the flush) failed: there is no complete
-        # payload worth keeping, so remove the temporary file instead of
-        # leaking one per failed attempt.
-        with contextlib.suppress(Exception):
-            temp_fh.close()
-        with contextlib.suppress(Exception):
-            os.remove(temp_name)
-        raise
-
-    try:
-        _publish_exclusive(temp_name, path)
-    except Exception as error:
-        # Keep the temporary file: deleting it here would silently
-        # destroy the payload the caller just wrote.
-        _annotate_preserved_payload(error, temp_name)
-        raise
+        try:
+            with temp_fh:
+                yield temp_fh
+                if not temp_fh.closed:
+                    temp_fh.flush()
+            os.fsync(sync_fd)
+        except BaseException:
+            # The caller's body (or the flush) failed: there is no
+            # complete payload worth keeping, so remove the temporary
+            # file instead of leaking one per failed attempt. Nothing is
+            # published from here, so the inode needs no pinning, and
+            # Windows refuses to remove a file that is still open: both
+            # descriptors go first.
+            with contextlib.suppress(Exception):
+                temp_fh.close()
+            with contextlib.suppress(OSError):
+                os.close(sync_fd)
+            sync_fd = -1
+            with contextlib.suppress(Exception):
+                os.remove(temp_name)
+            raise
+        if os.name == 'nt':  # pragma: no branch - platform constant
+            os.close(sync_fd)  # pragma: not-nt
+            sync_fd = -1  # pragma: not-nt
+        try:
+            _publish_exclusive(temp_name, path, written)
+        except Exception as error:
+            # Keep the temporary file: deleting it here would silently
+            # destroy the payload the caller just wrote.
+            _annotate_preserved_payload(error, temp_name)
+            raise
+    finally:
+        # Still open after a POSIX publication, successful or not. The
+        # failed body and the Windows publication closed it already, so
+        # on POSIX the false branch is only taken while an exception
+        # propagates and on Windows the true branch is never taken.
+        if sync_fd != -1:  # pragma: no branch
+            os.close(sync_fd)  # pragma: not-posix
 
     with contextlib.suppress(Exception):
         os.remove(temp_name)
@@ -458,6 +661,7 @@ def _reinit_state_locks_after_fork() -> None:
             )
             if reinit is not None:
                 reinit()  # pragma: not-posix
+        lock._after_fork_in_child()  # pyright: ignore[reportPrivateUsage]
 
 
 # Windows has no fork, and no `os.register_at_fork` to register with. The
@@ -652,6 +856,17 @@ class LockBase(
             The locks to reinitialize; the state lock alone here.
         """
         return (self._state_lock,)
+
+    def _after_fork_in_child(self) -> None:
+        """Adjust per-process state in a freshly forked child.
+
+        Called by `_reinit_state_locks_after_fork` for every live lock
+        after its Python locks were reset, before the child runs any
+        code of its own. The base class has nothing per process beyond
+        those locks; `~portalocker.redis.RedisLock` draws a fresh holder
+        identity here so a forked sibling is a distinct holder on the
+        wire.
+        """
 
     @abc.abstractmethod
     def acquire(
@@ -898,7 +1113,7 @@ def _chain_release_error(
         depth += 1
     exc_value.__context__ = release_error
     with contextlib.suppress(Exception):
-        exc_value.add_note(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        exc_value.add_note(  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
             'portalocker release failed; see exception context',
         )
 
@@ -1287,6 +1502,11 @@ class Lock(LockBase[IOT]):
 
             # Prepare the filehandle (truncate if needed)
             fh = self._prepare_locked_fh(fh)
+            # The publication runs inside the rollback scope: an
+            # interrupt landing on the state lock entry used to escape
+            # with the OS lock held by a descriptor no release could
+            # ever reach.
+            self._publish_fh(fh)
         except BaseException:
             # Every failed exit runs through here, interrupts included: a
             # `KeyboardInterrupt` in the retry sleep used to leak the
@@ -1294,17 +1514,38 @@ class Lock(LockBase[IOT]):
             # landing after a successful lock left the OS lock held by an
             # untracked descriptor with `release` a silent no-op. The
             # unlock is a harmless no-op on a descriptor that never got
-            # the lock, and both calls stay quiet so they cannot replace
+            # the lock, and all calls stay quiet so they cannot replace
             # whatever is propagating.
+            with contextlib.suppress(Exception):
+                self._unpublish_fh(fh)
             with contextlib.suppress(Exception):
                 portalocker.unlock(fh)
             with contextlib.suppress(Exception):
                 fh.close()
             raise
 
+        return fh
+
+    def _publish_fh(self, fh: IOT) -> None:
+        """Record the locked handle as held, under the state lock.
+
+        The single publication step of `acquire`. `RLock` overrides it
+        to bump its acquire count in the same scope, so the handle and
+        the count can never disagree.
+        """
         with self._state_lock:
             self.fh = fh
-        return fh
+
+    def _unpublish_fh(self, fh: IOT) -> None:
+        """Forget ``fh`` again if `Lock._publish_fh` already recorded it.
+
+        The rollback counterpart of `_publish_fh`, run when `acquire`
+        fails after the publication started. Comparing identities keeps
+        it from clearing a handle some other caller published since.
+        """
+        with self._state_lock:
+            if self.fh is fh:
+                self.fh = None
 
     def _prepare_locked_fh(self, fh: IOT) -> IOT:
         """Run `Lock._prepare_fh`, rolling the lock back when it fails.
@@ -1688,11 +1929,24 @@ class RLock(Lock[IOT]):
                 return self.fh
         # First acquire: take the OS lock outside the state lock, so a
         # blocking or retrying acquire cannot stall another thread's
-        # nested acquire or release behind it.
+        # nested acquire or release behind it. The count is bumped by
+        # `RLock._publish_fh`, in the same state lock scope that
+        # records the handle.
         fh = super().acquire(timeout, check_interval, fail_when_locked)
-        with self._state_lock:
-            self._acquire_count += 1
         return fh
+
+    def _publish_fh(self, fh: IOT) -> None:
+        """Record the handle and the first acquire in one scope."""
+        with self._state_lock:
+            self.fh = fh
+            self._acquire_count += 1
+
+    def _unpublish_fh(self, fh: IOT) -> None:
+        """Roll back `RLock._publish_fh`, count included."""
+        with self._state_lock:
+            if self.fh is fh:
+                self.fh = None
+                self._acquire_count = 0
 
     def release(self) -> None:
         """Drop one acquire, unlocking once the count reaches zero.
@@ -2291,12 +2545,18 @@ class PidFileLock(TemporaryFileLock):
         a close failure after a write failure is chained onto the original
         error instead of replacing it.
         """
-        temp_path: str = f'{self.filename}.{os.getpid()}.tmp'
-        pid_file: typing.TextIO = open(  # noqa: SIM115
-            temp_path,
-            'w',
-            encoding='ascii',
+        # The temporary file is created exclusively under a random name
+        # by the same helper `open_atomic` uses. The old predictable
+        # ``<filename>.<pid>.tmp`` name was opened without ``O_EXCL``,
+        # so an entry planted there by another writer in the directory
+        # was written through and then promoted to the pid file.
+        temp_fh, temp_path = _open_exclusive_temp(
+            pathlib.Path(self.filename),
+            binary=False,
         )
+        # The pid is ASCII digits, so the helper's locale text mode and
+        # the previous ``encoding='ascii'`` write the same bytes.
+        pid_file: typing.IO[str] = typing.cast('typing.IO[str]', temp_fh)
         try:
             try:
                 pid_file.write(str(os.getpid()))
@@ -2579,10 +2839,16 @@ class PidFileLock(TemporaryFileLock):
             not validate).
         """
         try:
-            with open(self.filename, 'rb') as f:
-                raw: bytes = f.read()
+            raw: bytes = _read_regular_file_bounded(
+                self.filename,
+                _PID_FILE_READ_LIMIT,
+            )
         except OSError as error:
             return None, error
+        if len(raw) > _PID_FILE_READ_LIMIT:
+            # Longer than any PID could be: junk, reported like other
+            # junk below, without ever reading the rest of the file.
+            return None, None
         # A valid PID is ASCII digits, so the file is read as bytes and
         # decoded as ASCII with undecodable bytes replaced: the
         # replacement characters fail the digit validation below exactly
@@ -2637,7 +2903,7 @@ class PidFileLock(TemporaryFileLock):
 
     # `PidFileLock` deliberately breaks the `Lock.__enter__` contract: it
     # reports the competing PID instead of returning a filehandle.
-    def __enter__(self) -> int | None:  # type: ignore[override]  # ty: ignore[invalid-method-override]
+    def __enter__(self) -> int | None:  # type: ignore[override]  # ty: ignore[incompatible-method-override]
         """Acquire the lock, reporting the competing PID on failure.
 
         Deliberately breaks the `Lock.__enter__` contract: instead of
@@ -3047,6 +3313,64 @@ def _slot_names(cls: type) -> list[str]:
     return names
 
 
+def _default_semaphore_directory() -> str:
+    """Return the default slot directory of a semaphore, not yet created.
+
+    On POSIX a per-user directory ``portalocker-<uid>`` under the system
+    temporary directory, which `_ensure_private_directory` creates with
+    mode ``0700`` on the first acquire. Windows temporary directories
+    are per user already, so there the system temporary directory itself
+    is the default.
+    """
+    base: str = tempfile.gettempdir()
+    if os.name != 'posix':
+        return base
+    uid: int = os.getuid()  # pragma: not-posix
+    return os.path.join(base, f'portalocker-{uid}')  # pragma: not-posix
+
+
+def _ensure_private_directory(path: str) -> None:
+    """Create ``path`` as a ``0700`` directory of this user, or refuse it.
+
+    The slot names of a semaphore are predictable, so the directory they
+    live in must not be writable by other local users. The directory is
+    created when missing, verified to be a real directory (a planted
+    symlink is refused rather than followed) owned by the current user,
+    and its mode is tightened to ``0700`` when it was ours but open.
+    A no-op outside POSIX.
+
+    Args:
+        path: The directory to create or verify.
+
+    Raises:
+        NotADirectoryError: Something that is not a directory, a symlink
+            included, sits at ``path``.
+        PermissionError: The directory is owned by another user.
+        FileNotFoundError: The parent directory does not exist.
+    """
+    if os.name != 'posix':
+        return
+    with contextlib.suppress(FileExistsError):  # pragma: not-posix
+        os.mkdir(path, 0o700)
+    entry: os.stat_result = os.lstat(path)  # pragma: not-posix
+    if not stat.S_ISDIR(entry.st_mode):  # pragma: not-posix
+        raise OSError(
+            errno.ENOTDIR,
+            f'semaphore directory {path!r} is not a directory',
+            path,
+        )
+    uid: int = os.getuid()  # pragma: not-posix
+    if entry.st_uid != uid:  # pragma: not-posix
+        raise PermissionError(
+            errno.EACCES,
+            f'semaphore directory {path!r} is owned by uid {entry.st_uid}, '
+            f'not by uid {uid}',
+            path,
+        )
+    if stat.S_IMODE(entry.st_mode) != 0o700:  # pragma: not-posix
+        os.chmod(path, 0o700)
+
+
 class BoundedSemaphore(LockBase['Lock | None']):
     """
     Bounded semaphore to prevent too many parallel processes from running.
@@ -3073,13 +3397,25 @@ class BoundedSemaphore(LockBase['Lock | None']):
     The slot files must survive for as long as a slot is held. A slot
     file that something else deletes mid-hold silently admits an extra
     holder, because the operating system lock lives on the deleted inode
-    where no new acquirer can see it. The default `directory` is the
-    system temporary directory, which tmp cleaners prune on many systems,
-    so point `directory` somewhere exempt from cleanup for anything long
-    running. On a multi-user system prefer a private directory as well: a
-    slot file created by another user is typically not writable for you,
-    and `acquire` then raises `PermissionError` instead of treating the
-    slot as busy.
+    where no new acquirer can see it. The default `directory` is a
+    private per-user directory ``portalocker-<uid>`` under the system
+    temporary directory on POSIX, created with mode ``0700`` on the
+    first acquire and refused when another user owns it or a symlink
+    sits at its path. On Windows, where temporary directories are per
+    user already, the default is the system temporary directory itself.
+    Tmp cleaners prune both on many systems, so point `directory`
+    somewhere exempt from cleanup for anything long running. The slot
+    names are predictable, so in a `directory` shared with other local
+    users anybody can create or lock the slot files in advance and deny
+    the semaphore, and a slot file created by another user is typically
+    not writable for you, which makes `acquire` raise `PermissionError`
+    instead of treating the slot as busy. A slot path is opened like any
+    other lock path, so a symlink planted there is followed and a FIFO
+    blocks the open, and only a private ``directory`` keeps other users
+    out. Up to 4.4.2 the default was the shared temporary directory
+    itself, so a process on 4.4.2 or older and one on this release do
+    not share default slots: pass the same explicit `directory` to both
+    during a mixed upgrade.
 
     Prefer `NamedBoundedSemaphore`, a drop-in replacement for this class.
     Without an explicit `name` this class falls back to the shared default
@@ -3106,7 +3442,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
         maximum: int,
         name: str = 'bounded_semaphore',
         filename_pattern: str = '{name}.{number:02d}.lock',
-        directory: str = tempfile.gettempdir(),
+        directory: str | None = None,
         timeout: float | None = DEFAULT_TIMEOUT,
         check_interval: float | None = DEFAULT_CHECK_INTERVAL,
         fail_when_locked: bool | None = True,
@@ -3121,10 +3457,16 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 the class documentation.
             filename_pattern: Pattern for the lock file names, formatted
                 with ``name`` and ``number``.
-            directory: Directory holding the lock files, the system
-                temporary directory by default. It must already exist;
-                acquiring inside a missing directory raises
-                `FileNotFoundError`.
+            directory: Directory holding the lock files. `None`, the
+                default, selects the private per-user directory described
+                in the class documentation, created on the first acquire.
+                An explicit directory must already exist; acquiring inside
+                a missing directory raises `FileNotFoundError`. A
+                directory assigned to the attribute after construction
+                counts as explicit: it is used as it is, never created
+                and never chmodded. The one exception is the path of
+                the private default itself, which gets the treatment of
+                the default whoever names it.
             timeout: See `LockBase`.
             check_interval: See `LockBase`.
             fail_when_locked: See `LockBase`. Defaults to `True` here.
@@ -3141,7 +3483,15 @@ class BoundedSemaphore(LockBase['Lock | None']):
         self.maximum = maximum
         self.name = name
         self.filename_pattern = filename_pattern
-        self.directory = directory
+        # The private default this constructor picked, or `None` for a
+        # directory of the caller. `try_lock` compares it with `directory`
+        # on every sweep, so a directory assigned after construction is
+        # used as it is, the way 4.4.2 used every directory.
+        default: str | None = None
+        if directory is None:
+            default = directory = _default_semaphore_directory()
+        self._default_directory: str | None = default
+        self.directory: str = directory
         self.lock = None
         super().__init__(
             timeout=timeout,
@@ -3217,6 +3567,31 @@ class BoundedSemaphore(LockBase['Lock | None']):
             setattr(self, name, value)
         self._state_lock = threading.RLock()
         _live_locks.add(self)
+
+    def _own_state_lock(self) -> threading.RLock:
+        """Return the state lock, creating it for a twin restored without.
+
+        `__getstate__` leaves the thread lock out and `__setstate__`
+        makes a new one. A subclass with a ``__setstate__`` of its own
+        that never calls the base one restores a twin without a thread
+        lock, where 4.4.2 handed that hook the lock inside ``__dict__``.
+        Such a twin gets its lock here, on its first `try_lock` or
+        `release`, and is registered for the fork hook like every other
+        instance.
+
+        Returns:
+            The state lock of this instance.
+        """
+        try:
+            return self._state_lock
+        except AttributeError:
+            # `setdefault` is one atomic dictionary operation, so two
+            # threads that both find the lock missing agree on one lock.
+            state_lock: threading.RLock = vars(self).setdefault(
+                '_state_lock', threading.RLock()
+            )
+            _live_locks.add(self)
+            return state_lock
 
     def get_filenames(self) -> typing.Sequence[pathlib.Path]:
         """Return the path of every slot, in order.
@@ -3385,6 +3760,22 @@ class BoundedSemaphore(LockBase['Lock | None']):
         """
         if self.lock is not None:
             raise exceptions.LockException('Already locked')
+        # Only the private default is created and kept private: the one
+        # this instance picked itself, or the one the library would pick
+        # right now. The second covers a twin that a subclass rebuilt
+        # with `directory=self.directory`, which got the default as an
+        # argument and would find it missing. `portalocker-<uid>` is the
+        # library's own name, so whoever names it gets the same private
+        # directory. Any other directory, assigned after construction
+        # included, belongs to the caller and is used as it is. A
+        # subclass that skipped the base constructor has no default of
+        # its own. Outside POSIX the default is the temporary directory
+        # itself and `_ensure_private_directory` does nothing.
+        default: str | None = getattr(self, '_default_directory', None)
+        if (
+            default is not None and self.directory == default
+        ) or self.directory == _default_semaphore_directory():
+            _ensure_private_directory(self.directory)
         filename: Filename
         for filename in filenames:
             logger.debug('trying lock for %r', filename)
@@ -3401,7 +3792,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 except exceptions.AlreadyLocked:
                     # Taken by someone else; try the next candidate file.
                     continue
-                with self._state_lock:
+                with self._own_state_lock():
                     if self.lock is None:
                         self.lock = lock
                         published = True
@@ -3415,7 +3806,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 # `Lock.acquire` rolls its own failures back before
                 # raising, which makes the release below a no-op for
                 # interrupts landing inside the acquire itself.
-                with self._state_lock:
+                with self._own_state_lock():
                     if self.lock is lock:
                         self.lock = None
                 lock.release()
@@ -3443,7 +3834,7 @@ class BoundedSemaphore(LockBase['Lock | None']):
         rest are no-ops.
         """
         lock: Lock | None
-        with self._state_lock:
+        with self._own_state_lock():
             lock, self.lock = self.lock, None
         if lock is not None:
             lock.release()
@@ -3472,10 +3863,12 @@ class NamedBoundedSemaphore(BoundedSemaphore):
     acquired semaphore raises `TypeError`; only the configuration of an
     unheld semaphore is transferred, with a fresh local thread lock.
 
-    The slot files live in `directory`, the shared system temporary
-    directory by default. Prefer a private directory that no tmp cleaner
-    prunes: see `BoundedSemaphore` for how a deleted or foreign-owned slot
-    file breaks the semaphore.
+    The slot files live in `directory`. The default is the private
+    per-user directory ``portalocker-<uid>`` under the system temporary
+    directory on POSIX and the system temporary directory itself on
+    Windows. Tmp cleaners prune both on many systems, so prefer a
+    directory that is exempt from cleanup: see `BoundedSemaphore` for how
+    a deleted or foreign-owned slot file breaks the semaphore.
 
     >>> semaphore = NamedBoundedSemaphore(2, name='test')
     >>> str(semaphore.get_filenames()[0])
@@ -3492,7 +3885,7 @@ class NamedBoundedSemaphore(BoundedSemaphore):
         maximum: int,
         name: str | None = None,
         filename_pattern: str = '{name}.{number:02d}.lock',
-        directory: str = tempfile.gettempdir(),
+        directory: str | None = None,
         timeout: float | None = DEFAULT_TIMEOUT,
         check_interval: float | None = DEFAULT_CHECK_INTERVAL,
         fail_when_locked: bool | None = True,
@@ -3505,7 +3898,8 @@ class NamedBoundedSemaphore(BoundedSemaphore):
                 generates a random one, which only makes sense when the
                 semaphore object itself is handed to the other processes.
             filename_pattern: Pattern for the lock file names.
-            directory: Directory holding the lock files.
+            directory: Directory holding the lock files, see
+                `BoundedSemaphore` for the private per-user default.
             timeout: See `LockBase`.
             check_interval: See `LockBase`.
             fail_when_locked: See `LockBase`.
