@@ -173,36 +173,52 @@ Unreleased:
    longer than the frame bound, like any other frame. The locks on one
    client read their replies through one extra connection pool, which
    stays for as long as the client's pool does. For a client's
-   ``ConnectionPool`` that pool has no limit of its own: reply waits do
-   not count against the client's ``max_connections``, and many of them
-   at one moment open more connections to the server than that limit
-   allows. For a client's ``BlockingConnectionPool`` it has the larger
-   of the client's ``max_connections`` and the default of the class,
-   with the client's ``timeout`` and ``queue_class`` as they were when
-   it was built. A held lock and a lock that has probed keep the pool
-   they read on after the client's pool is assigned another limit, wait
-   or queue class, and a new lock follows the assignment. With more
-   reply waits at one moment than a blocking pool's limit, the waits
-   beyond it wait for a connection, and one that gets none within the
-   client's ``timeout`` fails: ``probe`` raises ``ConnectionError`` and
-   ``acquire`` counts a failed attempt. A self-check among them reports
-   its lock lost when its own time is used up, which can be sooner.
-   4.4.2 failed more probes and self-checks in that situation. It had no
-   reply to wait for in a fenced ``acquire`` of a free channel, so one
-   that fails this way acquired there. A blocking pool class whose
-   constructor takes these limits under other names gets a reply pool
-   with the limits of its class. A pool class that waits at its limit
-   without deriving from ``BlockingConnectionPool`` is taken for one
-   that raises, and its reply pool waits as its class does by itself. A
-   ``queue_class`` that hands out connections first in, first out builds
-   new connection objects in every hold until the reply pool is full. A
-   connection argument or a ``queue_class`` that refers back to the
-   client or its pool, as a streaming credential provider does on
-   redis-py 8, keeps both pools for the life of the process, where 4.4.2
-   let the client's pool go with the client. A connection in the extra
-   pool is open only while a probe, a self-check or the confirm of a
-   fenced grant waits for replies. A lock that builds its own connection
-   has such a pool of its own, until ``release``.
+   ``ConnectionPool`` that pool has a limit of 65536 connections,
+   whatever the client's ``max_connections`` is and whatever the class
+   gives a pool by itself: reply waits do not count against the client's
+   limit, and many of them at one moment open more connections to the
+   server than that limit allows. It keeps one connection object,
+   without a socket, for every reply wait that was open at its busiest
+   moment. A reply wait beyond the 65536 gets what the pool class raises
+   at its limit: on redis-py 8 ``probe`` and a fenced ``acquire`` raise
+   ``MaxConnectionsError``, on redis-py 5 ``probe`` raises
+   ``ConnectionError`` and a fenced ``acquire`` counts a failed attempt,
+   and a self-check reports its lock lost. A pool class that refuses or
+   ignores an assignment to ``max_connections``, or that counts its
+   connections by itself, keeps the limit of its class in the reply
+   pool, and beyond that limit a fenced ``acquire`` of a free channel
+   fails where 4.4.2, which had no reply to wait for there, acquired.
+   For a client's ``BlockingConnectionPool`` it has the larger of the
+   client's ``max_connections`` and the default of the class, with the
+   client's ``timeout`` and ``queue_class`` as they were when it was
+   built. A held lock and a lock that has probed keep the pool they read
+   on after the client's pool is assigned another limit, wait or queue
+   class, and a new lock follows the assignment. With more reply waits
+   at one moment than the reply pool of a blocking pool has connections,
+   the waits beyond them wait for a connection, and one that gets none
+   within the client's ``timeout`` fails: ``probe`` raises
+   ``ConnectionError`` and ``acquire`` counts a failed attempt. A
+   self-check among them whose own time is used up while it waits
+   reports its lock lost once it gets a connection or the client's
+   ``timeout`` ends, and not before. 4.4.2 failed more probes and
+   self-checks in that situation. It had no reply to wait for in a
+   fenced ``acquire`` of a free channel, so one that fails this way
+   acquired there. A blocking pool class whose constructor takes these
+   limits under other names gets a reply pool with the limits of its
+   class. A pool class that waits at its limit without deriving from
+   ``BlockingConnectionPool`` is taken for one that raises: its reply
+   pool waits as its class does by itself, and in a forked child, where
+   redis-py resets a pool, a class that fills a queue from
+   ``max_connections`` fills 65536 slots. A ``queue_class`` that hands
+   out connections first in, first out builds new connection objects in
+   every hold until the reply pool is full. A connection argument or a
+   ``queue_class`` that refers back to the client or its pool, as a
+   streaming credential provider does on redis-py 8, keeps both pools
+   for the life of the process, where 4.4.2 let the client's pool go
+   with the client. A connection in the extra pool is open only while a
+   probe, a self-check or the confirm of a fenced grant waits for
+   replies. A lock that builds its own connection has such a pool of its
+   own, until ``release``.
  * The autofix workflow runs on pull requests only with a pinned ruff,
    and the master sync token is available only to jobs in the ``pypi``
    environment.
