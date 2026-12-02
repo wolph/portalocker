@@ -3162,6 +3162,21 @@ def _reuse_lock(
     )
 
 
+def _leave_two_idle_connections(connection: client.Redis) -> None:
+    """Leave the pool of the caller's ``connection`` two idle connections.
+
+    Two are taken at the same moment and both go back, so a pool that
+    had one connection object builds its second here. redis-py 5.0
+    requires a command name for ``get_connection``. Since redis-py 5.3
+    the argument is deprecated, and the ``DeprecationWarning`` it gives
+    is one the warning filter of the suite ignores.
+    """
+    pool: typing.Any = connection.connection_pool
+    taken: list[typing.Any] = [pool.get_connection('_') for _ in range(2)]
+    for idle in taken:
+        pool.release(idle)
+
+
 @pytest.mark.parametrize(
     'same_lock',
     [False, True],
@@ -3236,6 +3251,14 @@ def test_later_hold_builds_no_connection_inside_its_fenced_confirm(
     alone uses the wait up, no ping is published and the acquire of a
     free channel raises `AlreadyLocked`. Here every connection object
     built during the later hold takes twice as long as the wait.
+
+    The pool of the caller gets a second idle connection before the
+    later hold. The worker thread of the lock answers the ping of the
+    confirm with a publish on the client of the caller, and it can ask
+    that pool for a connection while the acquiring thread still has
+    one out for the ping. A pool with one connection object then builds
+    a second inside the wait, and the acquire fails for a connection of
+    the caller's pool, which is not what this test is about.
     """
     construction: _Construction = _Construction()
     connection: client.Redis = _slow_to_build_client(construction)
@@ -3244,6 +3267,7 @@ def test_later_hold_builds_no_connection_inside_its_fenced_confirm(
     lock.release()
     if not same_lock:
         lock = _reuse_lock(connection, fencing=True)
+    _leave_two_idle_connections(connection)
 
     construction.delay = _REUSE_BUILD_DELAY
     try:
