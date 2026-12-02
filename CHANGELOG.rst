@@ -174,19 +174,20 @@ Unreleased:
    When the pool of that connection has no idle connection at that
    moment, because the acquiring thread has its only one out, the pool
    builds a second one inside the wait as well, and an attempt whose
-   build takes longer than the wait fails. After an ``acquire`` that
-   raised from inside an attempt, ``fence_token`` is ``None``: the token
-   that was drawn for a grant whose confirm then raised is not shown. On
-   4.4.2 nothing could raise between the draw of the token and the grant
-   but an interrupt or a logging handler, which left the token readable,
-   and that case reads ``None`` now as well. An ``acquire`` that is
-   refused because the lock is already active leaves the token of that
-   hold. A fenced grant or a self-check ignores the lock's own reply
-   when it is longer than the frame bound, like any other frame. The
-   locks on one client read their replies through one extra connection
-   pool, which stays for as long as the client's pool does. For a
-   client's ``ConnectionPool`` that pool has a limit of 65536
-   connections, whatever the client's ``max_connections`` is and
+   build takes longer than the wait fails. A ``ConnectionPool`` that is
+   at its ``max_connections`` at that moment, as one with a limit of 1
+   is, builds none: the publish gets the pool's error and the attempt
+   fails, whatever a build takes. An attempt lost either way is one that
+   4.4.2, which had no such reply, did not lose. When an error leaves
+   ``acquire`` from inside the confirm of a fenced grant,
+   ``fence_token`` is ``None`` afterwards: the token that was drawn for
+   the grant is the token of no hold. While the confirm waits, the
+   property reads that token. A fenced grant or a self-check ignores the
+   lock's own reply when it is longer than the frame bound, like any
+   other frame. The locks on one client read their replies through one
+   extra connection pool, which stays for as long as the client's pool
+   does. For a client's ``ConnectionPool`` that pool has a limit of
+   65536 connections, whatever the client's ``max_connections`` is and
    whatever the class gives a pool by itself: reply waits do not count
    against the client's limit, and many of them at one moment open more
    connections to the server than that limit allows. It keeps one
