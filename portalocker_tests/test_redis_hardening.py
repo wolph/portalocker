@@ -808,6 +808,250 @@ def test_fenced_grant_confirm_abandons_when_the_lock_leaves_acquiring(
     assert lock._confirm_fenced_grant(decoding) is False
 
 
+# --- no fencing token on a lock whose fenced acquire raised ----------------
+
+
+def _fenced_lock(channel: str, connection: client.Redis) -> redis.RedisLock:
+    """Return a fenced lock whose confirm a slow run keeps.
+
+    The confirm of a grant has ``unavailable_timeout`` seconds for its
+    echo. A confirm that passes returns when the echo arrives, and one
+    a test makes raise does so at its first step, so nothing waits this
+    long while the tests pass.
+    """
+    return redis.RedisLock(
+        channel,
+        connection=connection,
+        thread_sleep_time=0.01,
+        unavailable_timeout=_CHECK_BUDGET,
+        fencing=True,
+        interrupt_on_lost=False,
+    )
+
+
+def _raise_on_the_reply_pool(
+    reply_pool: typing.Any,
+    original: typing.Callable[..., typing.Any],
+    error: BaseException,
+) -> typing.Callable[..., typing.Any]:
+    """Return ``original`` with ``error`` raised for a reply subscription.
+
+    The first argument of ``original`` is a pubsub. One on the reply
+    pool belongs to a reply wait, and every other one is served.
+    """
+
+    def refuse(
+        pubsub: client.PubSub,
+        *args: typing.Any,
+        **kwargs: typing.Any,
+    ) -> typing.Any:
+        if pubsub.connection_pool is reply_pool:
+            raise error
+        return original(pubsub, *args, **kwargs)
+
+    return refuse
+
+
+def _raise_out_of_the_confirm(
+    patch: pytest.MonkeyPatch,
+    lock: redis.RedisLock,
+    place: str,
+    error: BaseException,
+) -> None:
+    """Make the confirm of a fenced grant of ``lock`` raise ``error``.
+
+    The confirm runs between the draw of the token and the grant. It
+    subscribes to a reply channel on the reply pool, reads on that
+    subscription and publishes its ping on the client of the caller,
+    and ``place`` names the one of the three that raises.
+    """
+    connection: client.Redis = lock.get_connection()
+    reply_pool: typing.Any = _reply_pool(lock, connection)
+    if place == 'subscribe':
+        patch.setattr(
+            client.PubSub,
+            'subscribe',
+            _raise_on_the_reply_pool(
+                reply_pool,
+                client.PubSub.subscribe,
+                error,
+            ),
+        )
+    elif place == 'read':
+        patch.setattr(
+            redis,
+            '_read_frame',
+            _raise_on_the_reply_pool(reply_pool, redis._read_frame, error),
+        )
+    else:
+
+        def publish(*_args: typing.Any, **_kwargs: typing.Any) -> typing.Any:
+            raise error
+
+        patch.setattr(connection, 'publish', publish)
+
+
+@pytest.mark.parametrize(
+    ('place', 'error', 'raised'),
+    [
+        pytest.param(
+            'subscribe',
+            redis_exceptions.MaxConnectionsError('Too many connections'),
+            redis_exceptions.MaxConnectionsError,
+            id='subscribe-MaxConnectionsError',
+        ),
+        pytest.param(
+            'subscribe',
+            redis_exceptions.AuthenticationError('invalid password'),
+            redis_exceptions.AuthenticationError,
+            id='subscribe-AuthenticationError',
+        ),
+        pytest.param(
+            'read',
+            redis_exceptions.NoPermissionError('no access to the channel'),
+            redis_exceptions.NoPermissionError,
+            id='read-NoPermissionError',
+        ),
+        pytest.param(
+            'publish',
+            RuntimeError('the publish broke'),
+            RuntimeError,
+            id='publish-RuntimeError',
+        ),
+        pytest.param(
+            'read',
+            KeyboardInterrupt(),
+            KeyboardInterrupt,
+            id='read-KeyboardInterrupt',
+        ),
+        pytest.param(
+            'subscribe',
+            SystemExit(1),
+            SystemExit,
+            id='subscribe-SystemExit',
+        ),
+        pytest.param(
+            'subscribe',
+            redis_exceptions.ConnectionError('the connection dropped'),
+            exceptions.AlreadyLocked,
+            id='subscribe-ConnectionError',
+        ),
+    ],
+)
+def test_fenced_acquire_that_raises_out_of_its_confirm_leaves_no_token(
+    redis_connection: ConnectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    place: str,
+    error: BaseException,
+    raised: type[BaseException],
+) -> None:
+    """`fence_token` is `None` after a fenced ``acquire`` that raised.
+
+    The token is drawn before the confirm of the grant, and the confirm
+    waits for a reply, which 4.4.2 did not. An error that leaves
+    ``acquire`` from inside that wait leaves a lock that holds nothing,
+    so the token it drew is the token of no grant. The cases are the
+    kinds of error that can leave the confirm: a connection error the
+    lock does not retry (the first two), any other exception of
+    redis-py or of the caller's own classes, and an interrupt. The last
+    case is a connection error the lock does retry: the attempt is
+    abandoned and ``acquire(timeout=0)`` raises `AlreadyLocked`.
+
+    Nothing else about the failed acquire differs from one that failed
+    before the draw: it raises the error as it is, the lock is inactive
+    and off the channel, another lock takes the channel, and the same
+    lock acquires afterwards with the next token. The token of the
+    failed attempt is a gap in the counter.
+    """
+    channel: str = str(random.random())
+    connection: client.Redis = redis_connection()
+    lock: redis.RedisLock = _fenced_lock(channel, connection)
+    with monkeypatch.context() as patch:
+        _raise_out_of_the_confirm(patch, lock, place, error)
+        with pytest.raises(raised) as caught:
+            lock.acquire(timeout=0)
+
+    assert (caught.value is error) == (raised is type(error))
+    assert lock.pubsub is None
+    assert lock.thread is None
+    assert not _lost(lock)
+    assert connection.pubsub_numsub(channel)[0][1] == 0
+    other: redis.RedisLock = redis.RedisLock(
+        channel,
+        connection=redis_connection(),
+        thread_sleep_time=0.01,
+    )
+    other.acquire(timeout=0)
+    other.release()
+    assert lock.fence_token is None
+
+    lock.acquire(timeout=0)
+    try:
+        assert lock.fence_token == 2
+    finally:
+        lock.release()
+
+
+def test_fenced_acquire_whose_rollback_is_interrupted_leaves_no_token(
+    redis_connection: ConnectionFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The token is gone before the rollback of the failed acquire runs.
+
+    The rollback is a ``release``, and an interrupt can arrive in it as
+    in any other call. The caller then gets the interrupt out of
+    ``acquire`` and still reads no token of a grant that did not
+    happen.
+    """
+    lock: redis.RedisLock = _fenced_lock(
+        str(random.random()),
+        redis_connection(),
+    )
+
+    def interrupted() -> None:
+        raise KeyboardInterrupt
+
+    try:
+        with monkeypatch.context() as patch:
+            _raise_out_of_the_confirm(
+                patch,
+                lock,
+                'publish',
+                RuntimeError('the publish broke'),
+            )
+            patch.setattr(lock, 'release', interrupted)
+            with pytest.raises(KeyboardInterrupt):
+                lock.acquire(timeout=0)
+
+        assert lock.fence_token is None
+    finally:
+        lock.release()
+
+
+def test_acquire_refused_on_an_active_lock_keeps_the_token_of_its_hold(
+    redis_connection: ConnectionFactory,
+) -> None:
+    """An ``acquire`` a held lock refuses starts no acquisition.
+
+    It raises before anything of the hold is touched, so the lock is
+    still held and still reads the token of that hold. This is the one
+    ``acquire`` that raises and leaves a token, and the token is that
+    of a grant that did happen.
+    """
+    lock: redis.RedisLock = _fenced_lock(
+        str(random.random()),
+        redis_connection(),
+    )
+    lock.acquire(timeout=0)
+    try:
+        with pytest.raises(exceptions.LockException, match='already active'):
+            lock.acquire(timeout=0)
+        assert lock.fence_token == 1
+        lock.ensure_held()
+    finally:
+        lock.release()
+
+
 # --- review follow-ups: nonce clobbering, drain cap, response decoding -----
 
 

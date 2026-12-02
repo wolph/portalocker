@@ -661,13 +661,13 @@ _POOL_LIMITS: tuple[str, ...] = ('max_connections', 'timeout', 'queue_class')
 #: gets what the pool class raises at its limit, which for the
 #: ``ConnectionPool`` of redis-py is ``MaxConnectionsError`` on
 #: redis-py 8 and a ``ConnectionError`` on redis-py 5. ``probe`` raises
-#: that error. A fenced ``acquire`` raises it on redis-py 8, because
-#: the lock retries no ``MaxConnectionsError``. On redis-py 5 it counts
-#: the plain ``ConnectionError`` as a failed attempt, tries again
-#: within its timeout and raises ``AlreadyLocked`` when none of the
-#: attempts gets a connection. A self-check that gets the error reports
-#: the lock lost. An ``acquire`` without fencing of a free channel
-#: reads no reply and is granted.
+#: that error. On redis-py 8 so does every ``acquire`` that has a reply
+#: to wait for, because the lock retries no ``MaxConnectionsError``. On
+#: redis-py 5 such an ``acquire`` counts the plain ``ConnectionError``
+#: as a failed attempt, tries again within its timeout and raises
+#: ``AlreadyLocked`` when none of the attempts gets a connection. A
+#: self-check that gets the error reports the lock lost. An ``acquire``
+#: without fencing of a free channel reads no reply and is granted.
 _REPLY_POOL_LIMIT: int = 2**16
 
 
@@ -4741,6 +4741,18 @@ class RedisLock(utils.LockBase['RedisLock']):
             # Cancellation can arrive during subscription setup or while
             # an elected writer waits between attempts. Neither site is
             # covered by the probe's rollback.
+            #
+            # Every error that leaves from inside an attempt passes
+            # here, and none of them leaves a grant behind. A token
+            # drawn for a grant whose confirm then raised is the token
+            # of no hold, so it goes here, before the rollback and
+            # whatever that raises. `release` cannot do it: it keeps
+            # the token of a hold that was granted. An acquire that
+            # runs out of time needs none of this, because an attempt
+            # that fails without an error gives up its own token
+            # (`_abandon_failed_attempt`).
+            with self._state_lock:
+                self._fence_token = None
             self._roll_back_terminal_acquire_failure()
             raise
 
@@ -5062,7 +5074,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         survives a loss and a `release`, so bare
         ``acquire()``/``release()`` callers and forensic logging can
         still read which token the hold carried. The next `acquire`
-        resets it to `None`. With fencing enabled the lock is never
+        resets it to `None`, and it stays `None` when that `acquire`
+        raises: a token drawn for a grant that was then not confirmed
+        is never shown. Only an `acquire` that is refused because the
+        lock is already active leaves the token, which is that of the
+        hold it left alone. With fencing enabled the lock is never
         reported held without a token, because the token is drawn
         before `_confirm_held` runs.
 
