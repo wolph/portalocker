@@ -215,7 +215,7 @@ def test_release_locks_at_exit_suppresses_release_errors(
         raise RuntimeError('release failed at exit')
 
     # Instance attribute shadows the method for this object only.
-    broken.release = exploding_release  # type: ignore[method-assign]  # ty: ignore[invalid-assignment]  # noqa: E501
+    broken.release = exploding_release  # type: ignore[method-assign]  # noqa: E501
 
     try:
         utils._release_locks_at_exit()
