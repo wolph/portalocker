@@ -124,10 +124,6 @@ and patches are welcome. See the
 [contribution guide](https://github.com/wolph/portalocker/blob/develop/CONTRIBUTING.md)
 for development and test commands.
 
-To report a security vulnerability, please use the
-[Tidelift security contact](https://tidelift.com/security).
-Tidelift will coordinate the fix and disclosure.
-
 ## Support
 
 portalocker is maintained by [Rick van Hattem](https://github.com/wolph) in
