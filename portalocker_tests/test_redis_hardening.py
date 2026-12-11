@@ -1799,6 +1799,7 @@ _ATTRIBUTES_NEWER_THAN_4_4_2: frozenset[str] = frozenset(
     {
         '_expected_ping_nonce',
         '_seen_ping_nonce',
+        '_ping_handover',
         '_foreign_subscribers_warned',
     }
 )

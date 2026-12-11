@@ -118,6 +118,7 @@ import functools
 import json
 import logging
 import os
+import queue
 import random
 import re
 import threading
@@ -1595,7 +1596,7 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
-    # The three attributes below did not exist in 4.4.2. Each has a class
+    # The four attributes below did not exist in 4.4.2. Each has a class
     # level default, so an instance that never ran this constructor (a
     # subclass restoring a saved instance dictionary in `__setstate__`,
     # as it could in 4.4.2) reads the idle value instead of raising
@@ -1608,6 +1609,11 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: The nonce `_on_channel_message` recorded when the ping of that
     #: check arrived through the held subscription, or `None`.
     _seen_ping_nonce: str | None = None
+    #: Where the thread that reads the held subscription leaves the ping
+    #: of a fenced-grant confirm for the thread that waits for its echo.
+    #: `None` whenever no such confirm waits for its ping, so an idle
+    #: lock never has a queue in its state. See `_on_channel_message`.
+    _ping_handover: queue.SimpleQueue[dict[str, str]] | None = None
     #: Whether this acquire already warned about a silent foreign
     #: subscriber. See `_warn_foreign_subscribers`.
     _foreign_subscribers_warned: bool = False
@@ -1718,6 +1724,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         # explains why that is safe. See `_await_own_echo`.
         self._expected_ping_nonce = None
         self._seen_ping_nonce = None
+        self._ping_handover = None
         self._foreign_subscribers_warned = False
         # Guards every `mode` and `writer_elected` transition made once
         # a subscription can exist. Only the constructor runs strictly
@@ -1829,6 +1836,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             '_fence_token': None,
             '_expected_ping_nonce': None,
             '_seen_ping_nonce': None,
+            '_ping_handover': None,
             '_foreign_subscribers_warned': False,
             '_state_lock': threading.RLock(),
             '_mode_lock': threading.Lock(),
@@ -1950,8 +1958,13 @@ class RedisLock(utils.LockBase['RedisLock']):
         The inherited subscription, if any, still belongs to the parent
         and is only dropped, never torn down, by the child (see
         `_in_subscribing_process`).
+
+        A confirm that waited for its ping in the parent at the moment
+        of the fork belongs to a thread the child does not have, so the
+        child drops the hand-over of that ping as well.
         """
         self.holder_id = uuid.uuid4().hex
+        self._ping_handover = None
 
     def get_connection(self) -> redis.client.Redis:
         """Return the Redis connection, creating one on first use.
@@ -2062,9 +2075,30 @@ class RedisLock(utils.LockBase['RedisLock']):
         nonce, because `_await_own_echo` stores the expected nonce
         before it publishes the ping that carries it.
 
+        The ping of a fenced-grant confirm is published by the
+        acquiring thread and read here by the worker, and both use the
+        pool of the caller. An answer published from here would ask
+        that pool for a connection while the PUBLISH of the ping still
+        has one out, and would itself still have one out when the echo
+        is read and `acquire` returns. A pool of one that raises at its
+        limit then fails the worker, or the first command of the
+        application after the grant, where 4.4.2 sent no ping at all.
+        So this method does not run the hook for that one ping. It
+        leaves the message in `_ping_handover` for the thread that
+        waits for the echo, which runs the hook after its own PUBLISH
+        has returned (see `_answer_handed_ping`), and goes back to
+        reading. It never waits for that thread, so the pings of other
+        clients are answered while the confirm is in flight. The
+        hand-over is taken with the first frame that carries the nonce
+        and a confirm has one hand-over, so a copy of the ping that
+        another client publishes gets the hook here like any other
+        message. A self-check has no hand-over: the thread that waits
+        for its echo is the one that reads the ping here.
+
         Args:
             message: A redis-py pubsub message from the lock channel.
         """
+        handover: queue.SimpleQueue[dict[str, str]] | None = None
         if self._expected_ping_nonce is not None:
             data: dict[str, typing.Any] | None = _decode_frame(
                 message.get('data'),
@@ -2080,7 +2114,15 @@ class RedisLock(utils.LockBase['RedisLock']):
                     # passing check already earned.
                     if nonce == self._expected_ping_nonce:
                         self._seen_ping_nonce = nonce
-        self.channel_handler(message)
+                        # Taken with the ping, so a second frame that
+                        # carries the nonce finds no hand-over.
+                        handover = self._ping_handover
+                        self._ping_handover = None
+        if handover is None:
+            self.channel_handler(message)
+        else:
+            # Never blocks: the queue has no bound.
+            handover.put(message)
 
     def channel_handler(self, message: dict[str, str]) -> None:
         """Answer a liveness ping with this holder's record.
@@ -2088,6 +2130,10 @@ class RedisLock(utils.LockBase['RedisLock']):
         Called by `_on_channel_message`, the callback
         `_start_subscription` registers, so it runs on the
         `PubSubWorkerThread` for every message published to `channel`.
+        The one exception is the ping of this lock's own fenced-grant
+        confirm, which gets its one call on the thread that called
+        `acquire` (see `_answer_handed_ping`), or none when that
+        attempt ended first.
         Anything that is not a JSON object with a non-empty
         ``response_channel`` string is ignored, which keeps unrelated
         traffic on the channel harmless.
@@ -3030,6 +3076,15 @@ class RedisLock(utils.LockBase['RedisLock']):
         have to repeat the nonce, so the reply of a subclass that
         replaced `channel_handler` counts like the built-in one.
 
+        In a self-check this thread reads the ping from the held
+        subscription itself and the reply is published from that read.
+        In a fenced-grant confirm the worker reads the ping, records
+        the nonce and hands the message over, and this thread
+        publishes the reply through `_answer_handed_ping`. The echo of
+        a confirm therefore shows that the held subscription delivered
+        the ping, which is the claim of the confirm, and no longer that
+        the worker thread could publish on the pool of the caller.
+
         Args:
             connection: The command connection to publish on and to
                 build the response subscription from.
@@ -3053,9 +3108,16 @@ class RedisLock(utils.LockBase['RedisLock']):
         deadline: float = time.monotonic() + budget
         poll: float = min(self.thread_sleep_time, budget / 10)
         nonce: str = uuid.uuid4().hex
+        # Without a held subscription to service, another thread reads
+        # the ping and this one answers it (see `_on_channel_message`).
+        # A self-check reads its own ping and needs no hand-over.
+        handover: queue.SimpleQueue[dict[str, str]] | None = (
+            queue.SimpleQueue() if held_pubsub is None else None
+        )
         with self._state_lock:
             self._expected_ping_nonce = nonce
             self._seen_ping_nonce = None
+            self._ping_handover = handover
         response_channel: str = f'{self.channel}-{uuid.uuid4().hex}'
         response_pubsub: redis.client.PubSub = self._get_pubsub(
             self._get_response_client(connection),
@@ -3086,6 +3148,13 @@ class RedisLock(utils.LockBase['RedisLock']):
                     }
                 ),
             )
+            if handover is not None and not self._answer_handed_ping(
+                handover,
+                deadline,
+                poll,
+                expected_state,
+            ):
+                return False
             return self._await_self_check_frame(
                 response_pubsub,
                 held_pubsub,
@@ -3097,7 +3166,79 @@ class RedisLock(utils.LockBase['RedisLock']):
         finally:
             with self._state_lock:
                 self._expected_ping_nonce = None
+                self._ping_handover = None
             response_pubsub.close()
+
+    def _answer_handed_ping(
+        self,
+        handover: queue.SimpleQueue[dict[str, str]],
+        deadline: float,
+        poll: float,
+        expected_state: _LockState,
+    ) -> bool:
+        """Run `channel_handler` for the ping the reader handed over.
+
+        The second half of the hand-over `_on_channel_message` starts,
+        on the thread that published the ping and waits for its echo.
+        It runs after that PUBLISH has returned, so the PUBLISH of the
+        ping and the PUBLISH of its answer use the pool of the caller
+        one after the other, and the connection of the answer is back
+        in that pool before the echo can be read.
+
+        The message can only come out of the hand-over, which only the
+        reader of the held subscription fills. This thread knows what
+        it published, and it still answers nothing the subscription did
+        not deliver.
+
+        The wait blocks on the hand-over itself, so it ends when the
+        reader leaves the ping there and not at the next polling
+        interval. The lifecycle state is read after every wait and
+        before the hook runs: a ping handed over to an attempt that has
+        ended is not answered, because nobody waits for that answer.
+
+        An `Exception` out of the hook goes where it went while the
+        worker ran the hook, to `_on_worker_exception`, which records
+        it, logs the failed attempt and stops the worker. Anything else
+        (`KeyboardInterrupt`, `SystemExit`) is no failure of the hook
+        on this thread: it is how the thread that called `acquire` is
+        interrupted, and it leaves this method like an interrupt
+        anywhere else in the confirm.
+
+        Args:
+            handover: The hand-over of the confirm in flight.
+            deadline: Monotonic instant at which the confirm gives up.
+            poll: Seconds one wait on the hand-over may block.
+            expected_state: The state the lock must remain in.
+
+        Returns:
+            True when the hook ran and returned. False when the
+            deadline passed without a ping, or the hook raised.
+
+        Raises:
+            _SelfCheckAbandoned: The lock left ``expected_state``.
+        """
+        while time.monotonic() < deadline:
+            message: dict[str, str] | None = None
+            with contextlib.suppress(queue.Empty):
+                message = handover.get(timeout=poll)
+            with self._state_lock:
+                if self._lock_state is not expected_state:
+                    raise _SelfCheckAbandoned
+            if message is None:
+                continue
+            try:
+                self.channel_handler(message)
+            except Exception as error:  # noqa: BLE001
+                worker: PubSubWorkerThread | None = self.thread
+                if worker is not None:
+                    self._on_worker_exception(
+                        error,
+                        typing.cast('redis.client.PubSub', worker.pubsub),
+                        worker,
+                    )
+                return False
+            return True
+        return False
 
     def _await_self_check_frame(
         self,
