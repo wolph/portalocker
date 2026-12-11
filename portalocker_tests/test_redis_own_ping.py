@@ -17,6 +17,7 @@ its public hook with the thread it ran on. Nothing sleeps to get there.
 
 from __future__ import annotations
 
+import _thread
 import copy
 import json
 import logging
@@ -54,6 +55,10 @@ _FAILING_CONFIRM_BUDGET: float = 0.5
 #: The nonce in the ping of another client.
 _FOREIGN_NONCE: str = 'f' * 32
 
+#: In the warning for an error of the hook that the handler of the
+#: worker is not given.
+_STALE_HOOK_ERROR: str = 'attempt has ended or has no worker thread'
+
 
 def _wait_for(
     predicate: typing.Callable[[], bool],
@@ -80,6 +85,26 @@ def _confirm_state(lock: redis.RedisLock) -> tuple[object, object]:
     """Return what a confirm keeps on the lock while it waits."""
     with lock._state_lock:
         return lock._expected_ping_nonce, lock._ping_handover
+
+
+def _free_for_a_second_thread(lock: redis.RedisLock) -> bool:
+    """Report whether a second thread can take the state lock right now.
+
+    The second thread asks without waiting, so the answer says who has
+    the lock at this moment and nothing is held up for it.
+    """
+    taken: list[bool] = []
+
+    def take() -> None:
+        got: bool = lock._state_lock.acquire(blocking=False)
+        taken.append(got)
+        if got:
+            lock._state_lock.release()
+
+    thread: threading.Thread = threading.Thread(target=take)
+    thread.start()
+    thread.join(_GATE_BUDGET)
+    return taken == [True]
 
 
 def _record(data: object) -> dict[str, typing.Any]:
@@ -169,6 +194,9 @@ class _Watch:
         self.handled: list[BaseException] = []
         #: What the handler of the worker left in ``_lost_error``.
         self.recorded: list[BaseException | None] = []
+        #: Whether a second thread could take the state lock of the lock
+        #: while the handler ran on the thread that calls ``acquire``.
+        self.state_lock_free: list[bool] = []
         self.refusals: list[tuple[int, BaseException]] = []
         self.timed_out: int = 0
 
@@ -223,7 +251,10 @@ class _WatchedRedisLock(redis.RedisLock):
         pubsub: client.PubSub,
         worker: client.PubSubWorkerThread,
     ) -> None:
-        self.watch.handled.append(error)
+        watch: _Watch = self.watch
+        watch.handled.append(error)
+        if threading.get_ident() == watch.acquirer:
+            watch.state_lock_free.append(_free_for_a_second_thread(self))
         super()._on_worker_exception(error, pubsub, worker)
         with self._state_lock:
             self.watch.recorded.append(self._lost_error)
@@ -565,6 +596,7 @@ def test_error_out_of_the_hook_fails_the_attempt_through_the_handler(
 
     assert time.monotonic() - started < _CONFIRM_BUDGET
     assert watch.handled == [error]
+    assert watch.recorded == [error]
     assert watch.hook_threads() == [watch.acquirer]
     assert watch.publishers('reply') == []
     assert logged in caplog.text
@@ -629,18 +661,15 @@ def _logged_error(record: logging.LogRecord) -> BaseException | None:
     return error
 
 
-def test_error_out_of_the_hook_after_a_release_still_reaches_the_handler(
+def test_handler_of_a_hook_error_runs_under_the_state_lock(
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A second thread released the lock while the hook ran.
+    """No other thread gets between the check of the attempt and the handler.
 
-    The release has taken the worker off the lock by the time the hook
-    raises. The error still goes to the handler of the worker, with the
-    worker of the attempt, as it did when the worker made the call: it
-    is recorded and logged as a failed attempt, in that one line. The
-    attempt ends as one that was released, nothing hangs, and the lock
-    is free for the next attempt.
+    The handler is called for the attempt the lock is still in, and it
+    is called with the state lock held. A second thread that wants to
+    release the lock and acquire it again has to wait until the handler
+    is done, so the handler cannot find the hold of that thread.
     """
     watch: _Watch = _Watch()
     watch.hold_ping = True
@@ -648,7 +677,41 @@ def test_error_out_of_the_hook_after_a_release_still_reaches_the_handler(
     watch.hook_error = error
     pool: ConnectionPool = _watched_pool(monkeypatch, watch)
     lock: _WatchedRedisLock = _watched_lock(pool, watch)
-    watch.in_hook = lambda: _release_on_another_thread(lock)
+
+    with pytest.raises(exceptions.AlreadyLocked):
+        lock.acquire(timeout=0)
+
+    assert watch.handled == [error]
+    assert watch.state_lock_free == [False]
+    assert _free_for_a_second_thread(lock)
+
+
+def test_error_out_of_the_hook_after_a_release_is_logged_and_recorded_nowhere(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A second thread released the lock while the hook ran.
+
+    The release has taken the worker off the lock by the time the hook
+    raises, so the attempt of that error is over. The handler of the
+    worker is not called for it, because what the handler records would
+    be found by whatever attempt comes next. The error is logged with
+    its traceback, in one line. The attempt ends as one that was
+    released, nothing hangs, and the lock is free for the next attempt.
+    """
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
+    pool: ConnectionPool = _watched_pool(monkeypatch, watch)
+    lock: _WatchedRedisLock = _watched_lock(pool, watch)
+    left_behind: list[BaseException | None] = []
+
+    def release_and_look() -> None:
+        _release_on_another_thread(lock)
+        left_behind.append(lock._lost_error)
+
+    watch.in_hook = release_and_look
 
     with (
         caplog.at_level(logging.WARNING, logger='portalocker.redis'),
@@ -656,14 +719,16 @@ def test_error_out_of_the_hook_after_a_release_still_reaches_the_handler(
     ):
         lock.acquire(timeout=0)
 
-    assert watch.handled == [error]
-    assert watch.recorded == [error]
+    assert watch.handled == []
     logged: list[logging.LogRecord] = _warnings(caplog)
     assert len(logged) == 1
-    assert 'worker failed while waiting' in logged[0].getMessage()
+    assert logged[0].levelno == logging.WARNING
+    assert _STALE_HOOK_ERROR in logged[0].getMessage()
     assert _logged_error(logged[0]) is error
     assert watch.hook_threads() == [watch.acquirer]
+    assert left_behind == [None]
     assert lock._lost_error is None
+    assert not _lost(lock)
     assert lock.fence_token is None
     assert lock.thread is None
     assert _confirm_state(lock) == (None, None)
@@ -675,6 +740,105 @@ def test_error_out_of_the_hook_after_a_release_still_reaches_the_handler(
         assert lock.fence_token == 2
     finally:
         lock.release()
+
+
+@pytest.mark.parametrize(
+    'interrupt_on_lost',
+    [False, True],
+    ids=['no-interrupt-on-lost', 'interrupt-on-lost'],
+)
+def test_error_out_of_the_hook_after_a_re_acquire_leaves_the_new_hold_alone(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    interrupt_on_lost: bool,
+) -> None:
+    """A second thread released and acquired again while the hook ran.
+
+    When the hook raises, the lock is held by the second thread, with
+    a worker and a token of its own. The error belongs to an attempt
+    that is over, so it is no loss of that hold: the handler of the
+    worker is not called, ``on_lost`` does not fire, nothing interrupts
+    the main thread and nothing is logged as an error. The error is
+    logged as a warning with its traceback.
+
+    The first attempt then ends as abandoned, and its teardown takes
+    the subscription of the second thread down with it. That is what
+    it did before the hook moved to this thread, whenever a second
+    thread got in at another point of the confirm, and it is left as
+    it is here.
+    """
+    interrupts: list[bool] = []
+    monkeypatch.setattr(
+        _thread, 'interrupt_main', lambda: interrupts.append(True)
+    )
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    pool: ConnectionPool = _watched_pool(
+        monkeypatch,
+        watch,
+        max_connections=None,
+    )
+    losses: list[redis.RedisLock] = []
+    lock: _WatchedRedisLock = _watched_lock(
+        pool,
+        watch,
+        interrupt_on_lost=interrupt_on_lost,
+        on_lost=losses.append,
+    )
+    second: list[object] = []
+    at_the_raise: list[tuple[bool, object, int | None, bool]] = []
+
+    def release_and_acquire() -> None:
+        try:
+            lock.release()
+            lock.acquire(timeout=0)
+        except BaseException as raised:  # noqa: BLE001
+            second.append(raised)
+        else:
+            second.append(lock.fence_token)
+
+    def let_a_second_thread_in_and_break() -> None:
+        # Once. The confirm of the second thread runs the stock hook.
+        watch.in_hook = None
+        thread: threading.Thread = threading.Thread(target=release_and_acquire)
+        thread.start()
+        thread.join(_GATE_BUDGET)
+        at_the_raise.append(
+            (
+                thread.is_alive(),
+                lock._lock_state,
+                lock.fence_token,
+                _lost(lock),
+            )
+        )
+        raise error
+
+    watch.in_hook = let_a_second_thread_in_and_break
+
+    with (
+        caplog.at_level(logging.WARNING, logger='portalocker.redis'),
+        pytest.raises(exceptions.AlreadyLocked),
+    ):
+        lock.acquire(timeout=0)
+
+    assert second == [2]
+    assert at_the_raise == [(False, redis._LockState.HELD, 2, False)]
+    assert watch.handled == []
+    assert losses == []
+    assert interrupts == []
+    logged: list[logging.LogRecord] = _warnings(caplog)
+    assert len(logged) == 1
+    assert logged[0].levelno == logging.WARNING
+    assert _STALE_HOOK_ERROR in logged[0].getMessage()
+    assert _logged_error(logged[0]) is error
+    assert lock._lost_error is None
+    assert not _lost(lock)
+    # The teardown of the abandoned first attempt, as before the change.
+    assert lock._lock_state is redis._LockState.IDLE
+    assert lock.fence_token is None
+    assert lock.thread is None
+    assert _confirm_state(lock) == (None, None)
 
 
 def test_error_out_of_the_hook_without_a_worker_is_logged(
@@ -717,7 +881,7 @@ def test_error_out_of_the_hook_without_a_worker_is_logged(
     assert watch.handled == []
     logged: list[logging.LogRecord] = _warnings(caplog)
     assert len(logged) == 2
-    assert 'with no worker thread' in logged[0].getMessage()
+    assert _STALE_HOOK_ERROR in logged[0].getMessage()
     assert _logged_error(logged[0]) is error
     assert 'did not echo afterwards' in logged[1].getMessage()
     assert watch.hook_threads() == [watch.acquirer]
