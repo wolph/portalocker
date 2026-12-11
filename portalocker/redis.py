@@ -2820,6 +2820,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         a bug in this method still ends in the classifier on its second
         pass instead of dying silently (#141).
 
+        One caller is not the worker. An `Exception` out of
+        `channel_handler` for the ping of a fenced-grant confirm is
+        handed in on the thread that called `acquire`, where that hook
+        runs (see `_answer_handed_ping`). This method therefore must
+        not assume the thread it is called on.
+
         What happens depends on where the lock is in its lifecycle,
         decided under `_state_lock`:
 
@@ -3198,11 +3204,27 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         An `Exception` out of the hook goes where it went while the
         worker ran the hook, to `_on_worker_exception`, which records
-        it, logs the failed attempt and stops the worker. Anything else
+        it, logs the failed attempt and stops the worker. The worker is
+        the one the lock had when the hook was called, so a release on
+        another thread while the hook ran does not lose the error, and
+        that attempt then ends as abandoned. Anything else
         (`KeyboardInterrupt`, `SystemExit`) is no failure of the hook
         on this thread: it is how the thread that called `acquire` is
         interrupted, and it leaves this method like an interrupt
         anywhere else in the confirm.
+
+        The deadline is the one of the confirm, which starts before the
+        ping is published, so both PUBLISH round trips of this thread
+        run inside it: the one of the ping and the one of the reply the
+        hook publishes. The echo is read only after the reply PUBLISH
+        has returned. A reply PUBLISH whose own answer comes back after
+        the deadline therefore fails the attempt, although the server
+        delivered the echo when it took that PUBLISH. With the same
+        delay on every connection the echo and that answer arrive
+        together, and the confirm takes as long as it did while the
+        worker published the reply. `unavailable_timeout` interrupts
+        neither PUBLISH in flight. The socket timeout of the caller's
+        client does.
 
         Args:
             handover: The hand-over of the confirm in flight.
@@ -3215,7 +3237,8 @@ class RedisLock(utils.LockBase['RedisLock']):
             deadline passed without a ping, or the hook raised.
 
         Raises:
-            _SelfCheckAbandoned: The lock left ``expected_state``.
+            _SelfCheckAbandoned: The lock left ``expected_state``,
+                before the hook ran or while it did.
         """
         while time.monotonic() < deadline:
             message: dict[str, str] | None = None
@@ -3224,18 +3247,38 @@ class RedisLock(utils.LockBase['RedisLock']):
             with self._state_lock:
                 if self._lock_state is not expected_state:
                     raise _SelfCheckAbandoned
+                # Read with the state. A release on another thread
+                # takes the worker off the lock once the lock has left
+                # this state, and an error of the hook below still has
+                # to reach the handler with the worker of this attempt.
+                worker: PubSubWorkerThread | None = self.thread
             if message is None:
                 continue
             try:
                 self.channel_handler(message)
             except Exception as error:  # noqa: BLE001
-                worker: PubSubWorkerThread | None = self.thread
-                if worker is not None:
+                if worker is None:
+                    # No path of the lock leaves an attempt without its
+                    # worker. Whatever did, the error is not dropped.
+                    logger.warning(
+                        'Redis lock %s hook failed for the ping of its '
+                        'own confirm on channel %r, with no worker thread '
+                        'to stop',
+                        self.holder_id,
+                        self.channel,
+                        exc_info=error,
+                    )
+                else:
                     self._on_worker_exception(
                         error,
                         typing.cast('redis.client.PubSub', worker.pubsub),
                         worker,
                     )
+                with self._state_lock:
+                    # An attempt that ended while the hook ran ends as
+                    # abandoned, like one that ended while it waited.
+                    if self._lock_state is not expected_state:
+                        raise _SelfCheckAbandoned from None
                 return False
             return True
         return False

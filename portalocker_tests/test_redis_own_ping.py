@@ -167,6 +167,8 @@ class _Watch:
         self.publishes: list[tuple[str, int]] = []
         self.hooks: list[tuple[int, dict[str, str]]] = []
         self.handled: list[BaseException] = []
+        #: What the handler of the worker left in ``_lost_error``.
+        self.recorded: list[BaseException | None] = []
         self.refusals: list[tuple[int, BaseException]] = []
         self.timed_out: int = 0
 
@@ -223,6 +225,8 @@ class _WatchedRedisLock(redis.RedisLock):
     ) -> None:
         self.watch.handled.append(error)
         super()._on_worker_exception(error, pubsub, worker)
+        with self._state_lock:
+            self.watch.recorded.append(self._lost_error)
 
 
 class _OwnReplyRedisLock(_WatchedRedisLock):
@@ -608,27 +612,58 @@ def test_interrupt_out_of_the_hook_leaves_acquire(
     assert _confirm_state(lock) == (None, None)
 
 
-def test_error_out_of_the_hook_after_a_release_has_no_worker_to_stop(
+def _warnings(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    """Return the records of the lock at warning level and above."""
+    return [
+        record
+        for record in caplog.records
+        if record.name == 'portalocker.redis'
+        and record.levelno >= logging.WARNING
+    ]
+
+
+def _logged_error(record: logging.LogRecord) -> BaseException | None:
+    """Return the exception whose traceback ``record`` carries, if any."""
+    info: typing.Any = record.exc_info
+    error: BaseException | None = info[1] if isinstance(info, tuple) else None
+    return error
+
+
+def test_error_out_of_the_hook_after_a_release_still_reaches_the_handler(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A second thread released the lock while the hook ran.
 
-    The worker is gone by the time the hook raises, so there is no
-    handler to tell and nothing to stop. The attempt is not granted,
-    nothing hangs, and the lock is free for the next attempt.
+    The release has taken the worker off the lock by the time the hook
+    raises. The error still goes to the handler of the worker, with the
+    worker of the attempt, as it did when the worker made the call: it
+    is recorded and logged as a failed attempt, in that one line. The
+    attempt ends as one that was released, nothing hangs, and the lock
+    is free for the next attempt.
     """
     watch: _Watch = _Watch()
     watch.hold_ping = True
-    watch.hook_error = RuntimeError('the hook broke')
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
     pool: ConnectionPool = _watched_pool(monkeypatch, watch)
     lock: _WatchedRedisLock = _watched_lock(pool, watch)
     watch.in_hook = lambda: _release_on_another_thread(lock)
 
-    with pytest.raises(exceptions.AlreadyLocked):
+    with (
+        caplog.at_level(logging.WARNING, logger='portalocker.redis'),
+        pytest.raises(exceptions.AlreadyLocked),
+    ):
         lock.acquire(timeout=0)
 
-    assert watch.handled == []
+    assert watch.handled == [error]
+    assert watch.recorded == [error]
+    logged: list[logging.LogRecord] = _warnings(caplog)
+    assert len(logged) == 1
+    assert 'worker failed while waiting' in logged[0].getMessage()
+    assert _logged_error(logged[0]) is error
     assert watch.hook_threads() == [watch.acquirer]
+    assert lock._lost_error is None
     assert lock.fence_token is None
     assert lock.thread is None
     assert _confirm_state(lock) == (None, None)
@@ -640,6 +675,56 @@ def test_error_out_of_the_hook_after_a_release_has_no_worker_to_stop(
         assert lock.fence_token == 2
     finally:
         lock.release()
+
+
+def test_error_out_of_the_hook_without_a_worker_is_logged(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """An error of the hook is never dropped, with or without a worker.
+
+    The attempt is still running and the lock has no worker thread to
+    hand to the handler, which no path of the lock itself leaves behind.
+    The error is logged with its traceback all the same, and the
+    attempt fails.
+    """
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
+    pool: ConnectionPool = _watched_pool(monkeypatch, watch)
+    lock: _WatchedRedisLock = _watched_lock(pool, watch)
+    workers: list[typing.Any] = []
+
+    def take_the_worker_away() -> None:
+        workers.append(lock.thread)
+        lock.thread = None
+
+    def give_the_worker_back() -> None:
+        lock.thread = workers[0]
+
+    # Away before the waiting thread looks for it, and back before the
+    # teardown of the failed attempt has to stop it.
+    watch.after_hold = take_the_worker_away
+    watch.in_hook = give_the_worker_back
+
+    with (
+        caplog.at_level(logging.WARNING, logger='portalocker.redis'),
+        pytest.raises(exceptions.AlreadyLocked),
+    ):
+        lock.acquire(timeout=0)
+
+    assert watch.handled == []
+    logged: list[logging.LogRecord] = _warnings(caplog)
+    assert len(logged) == 2
+    assert 'with no worker thread' in logged[0].getMessage()
+    assert _logged_error(logged[0]) is error
+    assert 'did not echo afterwards' in logged[1].getMessage()
+    assert watch.hook_threads() == [watch.acquirer]
+    assert lock.fence_token is None
+    assert lock.thread is None
+    assert not workers[0].is_alive()
+    assert _confirm_state(lock) == (None, None)
 
 
 def test_release_between_hand_over_and_hook_runs_no_hook(
