@@ -178,21 +178,42 @@ Unreleased:
    ``acquire`` returns, as on 4.4.2. For that one ping
    ``channel_handler`` runs on the thread that called ``acquire``, also
    in a subclass that replaced it, and for every other message on the
-   lock's worker thread. It runs at most once for that ping, because a
-   confirm whose attempt has ended does not answer it. An ``Exception``
-   it raises there fails the attempt, as it did on the worker thread,
-   and a ``KeyboardInterrupt`` or ``SystemExit`` raised there leaves
-   ``acquire``. When another thread released the lock through the same
-   object while the hook ran, that ``Exception`` is logged as a warning
-   and recorded nowhere, so it is never taken for the loss of a later
-   hold. Both PUBLISH commands run inside the wait and
-   ``unavailable_timeout`` interrupts neither: an attempt whose second
-   PUBLISH returns after the wait fails, although its reply was
-   delivered. While either is in flight, the pool of a client with
-   ``max_connections=1`` has no connection for the worker thread, and a
-   ping of another client that arrives in that moment gets the pool's
-   error instead of a reply, which fails the attempt. 4.4.2 had no
-   confirm and so no such moment. When an error leaves
+   lock's worker thread. It runs at most once for that ping, and not at
+   all when the attempt ended between the worker's read of the ping and
+   the call. A ping that the worker reads after its confirm has ended
+   gets the hook on the worker thread, like any other message. An
+   ``Exception`` the hook raises for that ping fails the attempt, and a
+   ``KeyboardInterrupt`` or ``SystemExit`` raised there leaves
+   ``acquire``. A subclass that replaced the private
+   ``_on_worker_exception`` gets that ``Exception`` on the thread that
+   called ``acquire``, and what its method raises leaves ``acquire``
+   too. The confirm shows that the held subscription delivered the
+   ping, not that the worker thread can publish: a lock whose worker
+   cannot is granted, as on 4.4.2, and loses the hold at the first ping
+   of another client. Both PUBLISH commands run inside the wait and
+   ``unavailable_timeout`` interrupts neither: an attempt in which one
+   of them returns after the wait fails, also when the reply was
+   delivered by then. While either is in flight, the pool of a client
+   with ``max_connections=1`` has no connection for the worker thread,
+   and a ping of another client that arrives in that moment gets the
+   pool's error instead of a reply, which fails the attempt. 4.4.2 had
+   no confirm and so no such moment. One ``RedisLock`` object in
+   several threads stays unsupported, as the ``acquire`` docstring of
+   4.4.2 says, and the confirm adds a case. When a second thread calls
+   ``release`` and then ``acquire`` on the object while the first
+   thread is inside the confirm of its fenced acquire, the attempt of
+   the first ends as abandoned and its teardown removes the
+   subscription of the second, with no ``on_lost`` and with ``lost``
+   still false, or the first returns as granted with ``fence_token``
+   ``None`` and loses the subscription to the teardown of the second.
+   An ``Exception`` that the hook raises after the second thread has
+   taken the worker thread of the attempt off the lock is logged as a
+   warning and is not taken for the loss of the new hold. One that it
+   raises a moment earlier can be: when the ``release`` and the grant
+   of the new ``acquire`` both land between the lock's check of that
+   worker thread and its handling of the error, the new hold is
+   reported as lost, with ``on_lost``. Use one instance per thread.
+   When an error leaves
    ``acquire`` from inside the confirm of a fenced grant,
    ``fence_token`` is ``None`` afterwards: the token that was drawn for
    the grant is the token of no hold. While the confirm waits, the

@@ -3210,7 +3210,6 @@ class RedisLock(utils.LockBase['RedisLock']):
         An `Exception` out of the hook goes where it went while the
         worker ran the hook, to `_on_worker_exception`, which records
         it, logs the failed attempt and stops the worker. That holds
-        while the attempt is still the one of the lock, which it is
         while the lock has the worker it had when the hook was called.
         The worker is compared under `_state_lock`, and the handler is
         called after that lock is let go, as the worker called it. A
