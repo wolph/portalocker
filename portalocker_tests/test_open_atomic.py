@@ -12,6 +12,7 @@ import typing
 import pytest
 
 import portalocker
+from portalocker import utils
 
 
 @pytest.mark.parametrize('absolute', [False, True])
@@ -239,6 +240,40 @@ def test_open_atomic_existing_destination_check_survives_optimization(
     assert completed.stdout == ''
     assert completed.stderr == ''
     assert target.read_bytes() == existing
+
+
+@pytest.mark.skipif(
+    os.name != 'posix',
+    reason='creating a symlink needs a privilege on Windows',
+)
+@pytest.mark.parametrize('points_at', ['nowhere', 'destination.bin'])
+def test_open_atomic_refuses_a_dangling_symlink_destination_on_entry(
+    tmp_path: pathlib.Path,
+    points_at: str,
+) -> None:
+    """A symlink that leads nowhere occupies the destination all the same.
+
+    The entry check has to see the link itself. A check that follows it
+    reports the name as free, runs the body and only fails at
+    publication, which keeps the payload: one full temporary file per
+    attempt. The second parameter is a link to itself, which resolves
+    to nothing either.
+    """
+    target: pathlib.Path = tmp_path / 'destination.bin'
+    target.symlink_to(tmp_path / points_at)
+
+    with (
+        pytest.raises(FileExistsError) as exc_info,
+        portalocker.open_atomic(target),
+    ):
+        pass
+
+    # The entry check names the destination alone. The publication
+    # would have named the temporary file first.
+    assert exc_info.value.filename == str(target)
+    assert exc_info.value.filename2 is None
+    assert list(tmp_path.iterdir()) == [target], 'a temp file was left'
+    assert target.is_symlink()
 
 
 def test_open_atomic_preserves_destination_created_before_publication(
@@ -616,3 +651,335 @@ def test_open_atomic_removes_temporary_file_on_keyboard_interrupt(
 
     assert not target.exists()
     assert not any(tmp_path.iterdir()), 'the interrupt leaked a temp file'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='entry swapping is POSIX only')
+@pytest.mark.parametrize('planted', ['regular', 'symlink'])
+def test_open_atomic_refuses_a_swapped_temporary_entry(
+    tmp_path: pathlib.Path,
+    planted: str,
+) -> None:
+    """The inode the body wrote is the only thing that may be published.
+
+    Somebody who can write to the destination directory swaps the entry
+    at the temporary name while the body runs. Publication must notice
+    that the entry no longer names the written inode and refuse, leaving
+    the destination absent and the planted target untouched.
+    """
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    victim: pathlib.Path = tmp_path / 'victim.bin'
+    victim.write_bytes(b'victim payload')
+
+    with (
+        pytest.raises(OSError) as info,
+        portalocker.open_atomic(destination) as file_handle,
+    ):
+        temporary = typing.cast(typing.BinaryIO, file_handle)
+        temporary.write(b'caller payload')
+        temporary.flush()
+        temp_name: pathlib.Path = pathlib.Path(temporary.name)
+        temp_name.unlink()
+        if planted == 'regular':
+            temp_name.write_bytes(b'planted payload')
+        else:
+            temp_name.symlink_to(victim)
+
+    assert not isinstance(info.value, FileExistsError)
+    assert not destination.exists()
+    assert victim.read_bytes() == b'victim payload'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='entry swapping is POSIX only')
+def test_open_atomic_syncs_closed_handle_without_reopening_by_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A body that closed the handle is synced through the kept
+    descriptor, so swapping the entry afterwards cannot redirect the
+    fsync or the publication to a planted file.
+    """
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    victim: pathlib.Path = tmp_path / 'victim.bin'
+    victim.write_bytes(b'victim payload')
+
+    with (
+        pytest.raises(OSError),
+        portalocker.open_atomic(destination) as file_handle,
+    ):
+        temporary = typing.cast(typing.BinaryIO, file_handle)
+        temporary.write(b'caller payload')
+        temp_name = pathlib.Path(temporary.name)
+        temporary.close()
+        temp_name.unlink()
+        temp_name.symlink_to(victim)
+
+    assert not destination.exists()
+    assert victim.read_bytes() == b'victim payload'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='entry swapping is POSIX only')
+@pytest.mark.parametrize('vanishes_by', ['unlink', 'rename'])
+def test_open_atomic_refuses_a_vanished_temporary_entry(
+    tmp_path: pathlib.Path,
+    vanishes_by: str,
+) -> None:
+    """A temporary name that disappeared is reported as missing.
+
+    The error is the one 4.4.2 raised from the link call: an
+    ``except FileNotFoundError`` around ``open_atomic`` keeps working,
+    ``filename`` is the temporary path and ``filename2`` the
+    destination, which is where an error handler reads the destination
+    from.
+    """
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    temp_names: list[pathlib.Path] = []
+
+    with (
+        pytest.raises(FileNotFoundError) as info,
+        portalocker.open_atomic(destination) as file_handle,
+    ):
+        temporary = typing.cast(typing.BinaryIO, file_handle)
+        temporary.write(b'caller payload')
+        temp_names.append(pathlib.Path(temporary.name))
+        if vanishes_by == 'unlink':
+            temp_names[0].unlink()
+        else:
+            temp_names[0].rename(tmp_path / 'moved.bin')
+
+    assert info.value.errno == errno.ENOENT
+    assert info.value.filename == str(temp_names[0])
+    assert info.value.filename2 == str(destination)
+    assert f'payload preserved at {temp_names[0]}' in str(info.value)
+    assert str(info.value).endswith(f'{str(destination)!r}')
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='hard links are POSIX only')
+def test_open_atomic_unlinks_a_destination_that_links_a_swapped_inode(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A swap that beats the pre-link check is caught after the link.
+
+    ``os.link`` is replaced by one that links a decoy instead of the
+    written inode, standing in for a swap landing between the identity
+    check and the link call. The destination entry that resulted must
+    be removed again and the publication must fail.
+    """
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    decoy: pathlib.Path = tmp_path / 'decoy.bin'
+    decoy.write_bytes(b'decoy')
+    real_link = os.link
+
+    def link_decoy(
+        src: typing.Any, dst: typing.Any, **kwargs: typing.Any
+    ) -> None:
+        real_link(decoy, dst, **kwargs)
+
+    monkeypatch.setattr(os, 'link', link_decoy)
+    with (
+        pytest.raises(OSError) as info,
+        portalocker.open_atomic(destination) as file_handle,
+    ):
+        typing.cast(typing.BinaryIO, file_handle).write(b'caller payload')
+
+    assert info.value.errno == portalocker.utils._STALE_ERRNO
+    assert not destination.exists()
+    assert decoy.read_bytes() == b'decoy'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='hard links are POSIX only')
+def test_open_atomic_rename_fallback_refuses_a_swapped_inode(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On a filesystem without hard links the rename is checked too."""
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    decoy: pathlib.Path = tmp_path / 'decoy.bin'
+    decoy.write_bytes(b'decoy')
+    real_rename = os.rename
+
+    def refuse_link(*_args: typing.Any, **_kwargs: typing.Any) -> None:
+        raise OSError(errno.ENOTSUP, 'no hard links here')
+
+    def rename_decoy(
+        src: typing.Any, dst: typing.Any, **kwargs: typing.Any
+    ) -> None:
+        real_rename(decoy, dst, **kwargs)
+
+    monkeypatch.setattr(os, 'link', refuse_link)
+    monkeypatch.setattr(os, 'rename', rename_decoy)
+    with (
+        pytest.raises(OSError) as info,
+        portalocker.open_atomic(destination) as file_handle,
+    ):
+        typing.cast(typing.BinaryIO, file_handle).write(b'caller payload')
+
+    assert info.value.errno == portalocker.utils._STALE_ERRNO
+    assert not destination.exists()
+
+
+@pytest.mark.skipif(
+    os.name != 'posix', reason='descriptor tables are POSIX only'
+)
+def test_open_atomic_keeps_a_descriptor_on_the_inode_while_publishing(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The written inode stays pinned by a descriptor during publication.
+
+    With every descriptor closed, another writer with access to the
+    directory could unlink the temporary file and get its inode number
+    reused by a file of their own, which the identity check would then
+    accept. An open descriptor keeps the inode allocated.
+    """
+    destination: pathlib.Path = tmp_path / 'result.bin'
+    real_publish = portalocker.utils._publish_exclusive
+    pinned: list[bool] = []
+
+    def open_descriptor_on(written: os.stat_result) -> bool:
+        for name in os.listdir('/dev/fd'):
+            try:
+                entry: os.stat_result = os.fstat(int(name))
+            except OSError:
+                continue
+            if (entry.st_dev, entry.st_ino) == (
+                written.st_dev,
+                written.st_ino,
+            ):
+                return True
+        return False
+
+    def observing_publish(
+        temp_name: str, path: pathlib.Path, written: os.stat_result
+    ) -> None:
+        pinned.append(open_descriptor_on(written))
+        real_publish(temp_name, path, written)
+
+    monkeypatch.setattr(
+        portalocker.utils, '_publish_exclusive', observing_publish
+    )
+    with portalocker.open_atomic(destination) as file_handle:
+        typing.cast(typing.BinaryIO, file_handle).write(b'payload')
+
+    assert pinned == [True]
+    assert destination.read_bytes() == b'payload'
+
+
+def _refuse_remove_of_open_file(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make ``os.remove`` refuse a file this process still has open.
+
+    That is what Windows does, and POSIX does not, so this is the only
+    way to see a descriptor that outlives the cleanup on a POSIX run.
+    """
+    real_remove: typing.Callable[..., None] = os.remove
+
+    def remove(path: str, *args: typing.Any, **kwargs: typing.Any) -> None:
+        target: os.stat_result = os.stat(path)
+        for name in os.listdir('/dev/fd'):
+            try:
+                entry: os.stat_result = os.fstat(int(name))
+            except OSError:
+                # The descriptor `os.listdir` used for the listing itself.
+                continue
+            if os.path.samestat(entry, target):
+                raise PermissionError(
+                    errno.EACCES,
+                    'The process cannot access the file because it is '
+                    'being used by another process',
+                    path,
+                )
+        real_remove(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'remove', remove)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='emulates Windows on POSIX')
+@pytest.mark.parametrize('body_error', [RuntimeError, KeyboardInterrupt])
+def test_open_atomic_closes_every_descriptor_before_failure_cleanup(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+    body_error: type[BaseException],
+) -> None:
+    """A failing body leaves no descriptor open when the file is removed.
+
+    Windows refuses to remove a file that is still open, and the
+    cleanup suppresses that refusal, so a descriptor kept past the body
+    leaks the temporary file there without any error.
+    """
+    _refuse_remove_of_open_file(monkeypatch)
+    target: pathlib.Path = tmp_path / 'destination.bin'
+
+    with (
+        pytest.raises(body_error),
+        portalocker.open_atomic(target) as file_handle,
+    ):
+        temporary: typing.BinaryIO = typing.cast(typing.BinaryIO, file_handle)
+        temporary.write(b'partial payload')
+        raise body_error
+
+    assert not target.exists()
+    assert not any(tmp_path.iterdir()), 'body failure leaked a temp file'
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='emulates Windows on POSIX')
+def test_open_atomic_removes_published_temporary_file_when_open_is_refused(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The temporary name is removed after a successful publication too."""
+    _refuse_remove_of_open_file(monkeypatch)
+    target: pathlib.Path = tmp_path / 'destination.bin'
+
+    with portalocker.open_atomic(target) as file_handle:
+        typing.cast(typing.BinaryIO, file_handle).write(b'payload')
+
+    assert target.read_bytes() == b'payload'
+    assert list(tmp_path.iterdir()) == [target]
+
+
+def test_require_written_inode_refuses_another_file(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A name that resolves to a different inode is stale, not existing.
+
+    Windows cannot unlink an open file, so the swap tests above are
+    POSIX only. The check itself runs before the Windows rename too,
+    which is why it is pinned here without a swap.
+    """
+    written_path: pathlib.Path = tmp_path / 'written.bin'
+    other_path: pathlib.Path = tmp_path / 'other.bin'
+    written_path.write_bytes(b'written')
+    other_path.write_bytes(b'other')
+    destination: pathlib.Path = tmp_path / 'destination.bin'
+    written: os.stat_result = os.stat(written_path)
+
+    utils._require_written_inode(str(written_path), written, destination)
+    with pytest.raises(OSError) as info:
+        utils._require_written_inode(str(other_path), written, destination)
+
+    assert not isinstance(info.value, FileExistsError)
+    assert info.value.errno == utils._STALE_ERRNO
+
+
+def test_require_written_inode_names_both_paths_for_a_missing_name(
+    tmp_path: pathlib.Path,
+) -> None:
+    """A missing temporary name is reported the way the link call did.
+
+    The rename on Windows and the hard link on POSIX both raised
+    ``FileNotFoundError`` with the destination in ``filename2`` before
+    the identity check ran in front of them, so the check passes that
+    on. Pinned without a swap so it runs on Windows as well.
+    """
+    written_path: pathlib.Path = tmp_path / 'written.bin'
+    written_path.write_bytes(b'written')
+    written: os.stat_result = os.stat(written_path)
+    missing: pathlib.Path = tmp_path / 'missing.bin'
+    destination: pathlib.Path = tmp_path / 'destination.bin'
+
+    with pytest.raises(FileNotFoundError) as info:
+        utils._require_written_inode(str(missing), written, destination)
+
+    assert info.value.filename == str(missing)
+    assert info.value.filename2 == str(destination)
+    assert str(info.value).endswith(f'{str(destination)!r}')
