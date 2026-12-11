@@ -3219,16 +3219,21 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         A lock that has that worker at the comparison is in this
         attempt, or a release on another thread has set it idle and has
-        not taken the worker off yet. The handler takes `_state_lock`
-        itself where it reads the state, and one window stays open
-        between the comparison and that read. For the handler to take
+        not taken the worker off yet, or a second thread got past the
+        guard of `acquire` before this attempt subscribed and runs on
+        the same worker. That second thread can hold the lock by now,
+        and the handler then takes the error of this hook for the loss
+        of its hold. The handler takes `_state_lock` itself where it
+        reads the state, and one window stays open between the
+        comparison and that read, as wide as whatever a handler of a
+        subclass does before it calls this one. For the handler to take
         the error of this hook for the loss of a hold, another thread
-        would have to finish in that window a `release`, which joins
-        the worker and sleeps 10 ms after it, and a whole new `acquire`
-        up to its grant. With a `release` and a new `acquire` that has
-        not been granted yet, the handler records the error in that
-        attempt, which can then refuse its grant as one whose worker
-        died. Neither is ruled out.
+        would have to finish in that window a `release`, which joins the
+        worker and sleeps 10 ms after it, and a whole new `acquire` up
+        to its grant. With a `release` and a new `acquire` that has not
+        been granted yet, the handler records the error in that attempt,
+        which can then refuse its grant as one whose worker died.
+        Neither is ruled out.
 
         When another thread released the lock while the hook ran and
         the worker is off the lock at the comparison, or that thread

@@ -208,11 +208,19 @@ Unreleased:
    ``None`` and loses the subscription to the teardown of the second.
    An ``Exception`` that the hook raises after the second thread has
    taken the worker thread of the attempt off the lock is logged as a
-   warning and is not taken for the loss of the new hold. One that it
-   raises a moment earlier can be: when the ``release`` and the grant
-   of the new ``acquire`` both land between the lock's check of that
-   worker thread and its handling of the error, the new hold is
-   reported as lost, with ``on_lost``. Use one instance per thread.
+   warning and is not taken for the loss of the new hold. One that
+   finds that worker thread still on the lock can be taken for the
+   loss of a hold of the other thread: ``on_lost`` runs, the main
+   thread is interrupted unless ``interrupt_on_lost`` is off, and the
+   teardown of the failed attempt then removes that hold and leaves
+   the object idle with ``lost`` false. Two orders end there. In one,
+   two threads raced ``acquire`` on the object and the second was
+   granted on the subscription of the first while the hook of the
+   first ran. In the other, a ``release`` and a granted ``acquire`` of
+   the second thread land between the lock's check of that worker
+   thread and its handling of the error, a gap of a few statements
+   that a replaced ``_on_worker_exception`` widens by whatever it does
+   before it calls the stock one. Use one instance per thread.
    When an error leaves
    ``acquire`` from inside the confirm of a fenced grant,
    ``fence_token`` is ``None`` afterwards: the token that was drawn for
