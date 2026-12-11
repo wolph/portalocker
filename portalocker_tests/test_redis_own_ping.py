@@ -815,10 +815,11 @@ def test_handler_that_releases_is_not_held_up_by_the_worker(
     """A replaced handler can release the lock on the acquiring thread.
 
     A subclass calls the stock handler of the worker and then
-    ``release``, which joins the worker. The worker wants the state
-    lock at that moment: for a round of the self-check of a lock with
-    ``self_check_interval``, or for the ping of another client that
-    carries a nonce while the confirm is in flight. A handler that was
+    ``release``, which joins the worker. The worker has entered the
+    code that takes the state lock by then: for a round of the
+    self-check of a lock with ``self_check_interval``, or for the ping
+    of another client that carries a nonce while the confirm is in
+    flight. A handler that was
     called with the state lock held would wait for a worker that waits
     for that lock, and ``acquire`` would never return. It returns with
     the failed attempt, as it did while the worker called the handler.

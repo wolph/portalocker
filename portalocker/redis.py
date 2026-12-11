@@ -2826,10 +2826,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         runs (see `_answer_handed_ping`). This method therefore must
         not assume the thread it is called on. That caller holds no
         lock, like the worker, and hands the error in when the lock
-        still had the worker of the attempt a moment before. For the
-        error to arrive for a hold, another thread would have to finish
-        a `release` and a whole new `acquire` in that moment (see
-        `_answer_handed_ping`).
+        still had the worker of the attempt a moment before. The error
+        can still arrive for a hold of another thread on the same
+        object: one that raced `acquire` and was granted on the worker
+        of this attempt, or one that finished a `release` and a whole
+        new `acquire` in that moment (see `_answer_handed_ping`).
 
         What happens depends on where the lock is in its lifecycle,
         decided under `_state_lock`:
