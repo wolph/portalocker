@@ -2824,9 +2824,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         `channel_handler` for the ping of a fenced-grant confirm is
         handed in on the thread that called `acquire`, where that hook
         runs (see `_answer_handed_ping`). This method therefore must
-        not assume the thread it is called on. That caller holds
-        `_state_lock` and hands the error in only while the lock still
-        has the worker of the attempt, so it never arrives for a hold.
+        not assume the thread it is called on. That caller holds no
+        lock, like the worker, and hands the error in when the lock
+        still had the worker of the attempt a moment before. For the
+        error to arrive for a hold, another thread would have to finish
+        a `release` and a whole new `acquire` in that moment (see
+        `_answer_handed_ping`).
 
         What happens depends on where the lock is in its lifecycle,
         decided under `_state_lock`:
@@ -3209,20 +3212,32 @@ class RedisLock(utils.LockBase['RedisLock']):
         it, logs the failed attempt and stops the worker. That holds
         while the attempt is still the one of the lock, which it is
         while the lock has the worker it had when the hook was called.
-        The question and the handler share one `_state_lock` block, and
-        every change of state takes that lock, so no other thread comes
-        to hold the lock in between. A lock with that worker is in this
-        attempt or was released a moment ago and is never held, because
-        a later attempt gets a worker of its own before it can hold.
-        The handler therefore never takes an error of this hook for the
-        loss of a hold.
+        The worker is compared under `_state_lock`, and the handler is
+        called after that lock is let go, as the worker called it. A
+        handler of a subclass may release the lock, a release joins the
+        worker, and the worker takes `_state_lock` on its own, for a
+        round of the self-check and for a ping that carries a nonce.
 
-        When another thread released the lock while the hook ran, or
-        released it and acquired it again, the attempt of the error is
-        over and the handler is not called. What it recorded, the next
-        attempt would find, and a hold it found, it would report as
-        lost. The error is logged as a warning with its traceback and
-        touches nothing, and the attempt ends as abandoned.
+        A lock that has that worker at the comparison is in this
+        attempt, or a release on another thread has set it idle and has
+        not taken the worker off yet. The handler takes `_state_lock`
+        itself where it reads the state, and one window stays open
+        between the comparison and that read. For the handler to take
+        the error of this hook for the loss of a hold, another thread
+        would have to finish in that window a `release`, which joins
+        the worker and sleeps 10 ms after it, and a whole new `acquire`
+        up to its grant. With a `release` and a new `acquire` that has
+        not been granted yet, the handler records the error in that
+        attempt, which can then refuse its grant as one whose worker
+        died. Neither is ruled out.
+
+        When another thread released the lock while the hook ran and
+        the worker is off the lock at the comparison, or that thread
+        acquired the lock again, the attempt of the error is over and
+        the handler is not called. What it recorded, the next attempt
+        would find, and a hold it found, it would report as lost. The
+        error is logged as a warning with its traceback and touches
+        nothing, and the attempt ends as abandoned.
 
         Anything that is no `Exception` (`KeyboardInterrupt`,
         `SystemExit`) is no failure of the hook on this thread: it is
@@ -3273,36 +3288,40 @@ class RedisLock(utils.LockBase['RedisLock']):
             try:
                 self.channel_handler(message)
             except Exception as error:  # noqa: BLE001
-                # One block for the question and the handler: every
-                # change of state takes this lock, so no other thread
-                # comes to hold the lock in between.
+                own_worker: PubSubWorkerThread | None = None
                 with self._state_lock:
                     if worker is not None and self.thread is worker:
-                        self._on_worker_exception(
-                            error,
-                            typing.cast('redis.client.PubSub', worker.pubsub),
-                            worker,
-                        )
-                    else:
-                        # The attempt of this error is over, or it had
-                        # no worker, which no path of the lock leaves
-                        # behind. Whatever the handler recorded or
-                        # stopped now would belong to another attempt.
-                        # The error is not dropped.
-                        logger.warning(
-                            'Redis lock %s hook failed for the ping of a '
-                            'confirm on channel %r whose attempt has '
-                            'ended or has no worker thread, so nothing '
-                            'is recorded or stopped',
-                            self.holder_id,
-                            self.channel,
-                            exc_info=error,
-                        )
+                        own_worker = worker
+                if own_worker is None:
+                    # The attempt of this error is over, or it had no
+                    # worker, which no path of the lock leaves behind.
+                    # Whatever the handler recorded or stopped now
+                    # would belong to another attempt. The error is
+                    # not dropped.
+                    logger.warning(
+                        'Redis lock %s hook failed for the ping of a '
+                        'confirm on channel %r whose attempt has ended '
+                        'or has no worker thread, so nothing is '
+                        'recorded or stopped',
+                        self.holder_id,
+                        self.channel,
+                        exc_info=error,
+                    )
+                else:
+                    # Called as the worker called it, with no lock
+                    # held. A handler of a subclass may release the
+                    # lock, and a release joins the worker, which takes
+                    # `_state_lock` on its own.
+                    self._on_worker_exception(
+                        error,
+                        typing.cast('redis.client.PubSub', own_worker.pubsub),
+                        own_worker,
+                    )
+                with self._state_lock:
                     # An attempt that ended while the hook ran ends as
                     # abandoned, like one that ended while it waited.
-                    abandoned: bool = self._lock_state is not expected_state
-                if abandoned:
-                    raise _SelfCheckAbandoned from None
+                    if self._lock_state is not expected_state:
+                        raise _SelfCheckAbandoned from None
                 return False
             return True
         return False

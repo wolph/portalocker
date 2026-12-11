@@ -52,6 +52,10 @@ _CONFIRM_BUDGET: float = 5.0
 #: its reply channel on a slow run, because the ping follows that.
 _FAILING_CONFIRM_BUDGET: float = 0.5
 
+#: Seconds a second thread keeps the state lock to see that something
+#: does not happen meanwhile, which is also what its test takes.
+_ABSENCE_BUDGET: float = 0.2
+
 #: The nonce in the ping of another client.
 _FOREIGN_NONCE: str = 'f' * 32
 
@@ -189,6 +193,16 @@ class _Watch:
         self.in_hook: typing.Callable[[], object] | None = None
         #: Raised by the hook for the lock's own ping.
         self.hook_error: BaseException | None = None
+        #: Run in the handler of the worker when it is called on the
+        #: thread that calls ``acquire``, before the stock handler.
+        self.in_handler: typing.Callable[[], object] | None = None
+        #: Set once the handler of the worker has been called.
+        self.handler_entered: threading.Event = threading.Event()
+        #: Set by the worker when it enters a round of the self-check.
+        self.tick_entered: threading.Event = threading.Event()
+        #: Set by the worker when it enters the callback of the
+        #: subscription with a frame that is no ping of the lock itself.
+        self.other_frame_entered: threading.Event = threading.Event()
         self.publishes: list[tuple[str, int]] = []
         self.hooks: list[tuple[int, dict[str, str]]] = []
         self.handled: list[BaseException] = []
@@ -219,6 +233,8 @@ class _WatchedRedisLock(redis.RedisLock):
         own: bool = _is_own_ping(message)
         if own and watch.drop_ping:
             return
+        if not own:
+            watch.other_frame_entered.set()
         if (
             own
             and watch.deliver_after_publish
@@ -253,11 +269,44 @@ class _WatchedRedisLock(redis.RedisLock):
     ) -> None:
         watch: _Watch = self.watch
         watch.handled.append(error)
+        watch.handler_entered.set()
         if threading.get_ident() == watch.acquirer:
             watch.state_lock_free.append(_free_for_a_second_thread(self))
+            if watch.in_handler is not None:
+                watch.in_handler()
         super()._on_worker_exception(error, pubsub, worker)
         with self._state_lock:
             self.watch.recorded.append(self._lost_error)
+
+    def _self_check_tick(self, held_pubsub: client.PubSub) -> None:
+        self.watch.tick_entered.set()
+        super()._self_check_tick(held_pubsub)
+
+
+class _ReleasingRedisLock(_WatchedRedisLock):
+    """Replaces the handler of the worker: the stock one, then a release."""
+
+    def _on_worker_exception(
+        self,
+        error: BaseException,
+        pubsub: client.PubSub,
+        worker: client.PubSubWorkerThread,
+    ) -> None:
+        super()._on_worker_exception(error, pubsub, worker)
+        self.release()
+
+
+class _BrokenHandlerRedisLock(_WatchedRedisLock):
+    """Replaces the handler of the worker with one that raises."""
+
+    def _on_worker_exception(
+        self,
+        error: BaseException,
+        pubsub: client.PubSub,
+        worker: client.PubSubWorkerThread,
+    ) -> None:
+        self.watch.handled.append(error)
+        raise ValueError('the handler broke')
 
 
 class _OwnReplyRedisLock(_WatchedRedisLock):
@@ -661,15 +710,15 @@ def _logged_error(record: logging.LogRecord) -> BaseException | None:
     return error
 
 
-def test_handler_of_a_hook_error_runs_under_the_state_lock(
+def test_handler_of_a_hook_error_runs_without_the_state_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No other thread gets between the check of the attempt and the handler.
+    """The handler is called with the state lock free.
 
-    The handler is called for the attempt the lock is still in, and it
-    is called with the state lock held. A second thread that wants to
-    release the lock and acquire it again has to wait until the handler
-    is done, so the handler cannot find the hold of that thread.
+    The thread that calls ``acquire`` hands the error to the handler of
+    the worker as the worker did, with no lock of the lock held. A
+    handler may release the lock, and a release joins the worker, which
+    takes the state lock on its own.
     """
     watch: _Watch = _Watch()
     watch.hold_ping = True
@@ -682,8 +731,185 @@ def test_handler_of_a_hook_error_runs_under_the_state_lock(
         lock.acquire(timeout=0)
 
     assert watch.handled == [error]
-    assert watch.state_lock_free == [False]
-    assert _free_for_a_second_thread(lock)
+    assert watch.state_lock_free == [True]
+
+
+def test_attempt_of_a_hook_error_is_checked_under_the_state_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whose error it is, is decided with the state lock held.
+
+    A second thread has the state lock when the hook raises, and keeps
+    it for a moment. The thread whose hook raised waits for that lock
+    before it looks at the worker of the lock, so the handler is not
+    called meanwhile. It is called once the lock is free.
+    """
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
+    pool: ConnectionPool = _watched_pool(monkeypatch, watch)
+    lock: _WatchedRedisLock = _watched_lock(pool, watch)
+    has_the_lock: threading.Event = threading.Event()
+    called_meanwhile: list[bool] = []
+
+    def hold_the_state_lock() -> None:
+        with lock._state_lock:
+            has_the_lock.set()
+            called_meanwhile.append(
+                watch.handler_entered.wait(_ABSENCE_BUDGET)
+            )
+
+    holder: threading.Thread = threading.Thread(target=hold_the_state_lock)
+
+    def let_a_second_thread_take_the_state_lock() -> None:
+        holder.start()
+        if not has_the_lock.wait(_GATE_BUDGET):
+            watch.timed_out += 1
+
+    watch.in_hook = let_a_second_thread_take_the_state_lock
+
+    with pytest.raises(exceptions.AlreadyLocked):
+        lock.acquire(timeout=0)
+
+    holder.join(_GATE_BUDGET)
+    assert not holder.is_alive()
+    assert watch.timed_out == 0
+    assert called_meanwhile == [False]
+    assert watch.handled == [error]
+
+
+def _acquire_on_a_thread_of_its_own(lock: _WatchedRedisLock) -> list[object]:
+    """Call ``lock.acquire(timeout=0)`` on a second thread and wait for it.
+
+    Returns what the call returned or raised, and nothing when it did
+    not come back within the gate budget. A test of a call that may
+    hang so fails on an assert, and the thread is a daemon that does
+    not keep the interpreter.
+    """
+    outcome: list[object] = []
+
+    def acquire() -> None:
+        # The thread that acquires is the one the watch tells apart.
+        lock.watch.acquirer = threading.get_ident()
+        try:
+            outcome.append(lock.acquire(timeout=0))
+        except BaseException as error:  # noqa: BLE001
+            outcome.append(error)
+
+    thread: threading.Thread = threading.Thread(target=acquire, daemon=True)
+    thread.start()
+    thread.join(_GATE_BUDGET)
+    return outcome
+
+
+@pytest.mark.parametrize(
+    'wanted_for',
+    ['a-round-of-the-self-check', 'a-ping-with-a-nonce'],
+)
+def test_handler_that_releases_is_not_held_up_by_the_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    wanted_for: str,
+) -> None:
+    """A replaced handler can release the lock on the acquiring thread.
+
+    A subclass calls the stock handler of the worker and then
+    ``release``, which joins the worker. The worker wants the state
+    lock at that moment: for a round of the self-check of a lock with
+    ``self_check_interval``, or for the ping of another client that
+    carries a nonce while the confirm is in flight. A handler that was
+    called with the state lock held would wait for a worker that waits
+    for that lock, and ``acquire`` would never return. It returns with
+    the failed attempt, as it did while the worker called the handler.
+    """
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
+    pool: ConnectionPool = _watched_pool(
+        monkeypatch,
+        watch,
+        max_connections=None,
+    )
+    options: dict[str, typing.Any] = {}
+    wanted: threading.Event = watch.other_frame_entered
+    if wanted_for == 'a-round-of-the-self-check':
+        options['self_check_interval'] = 5.0
+        wanted = watch.tick_entered
+    lock: _WatchedRedisLock = _watched_lock(
+        pool,
+        watch,
+        _ReleasingRedisLock,
+        **options,
+    )
+
+    def let_the_worker_want_the_state_lock() -> None:
+        wanted.clear()
+        if wanted is watch.other_frame_entered:
+            _publish_foreign_ping(pool, lock.channel)
+        if not wanted.wait(_GATE_BUDGET):
+            watch.timed_out += 1
+
+    watch.in_handler = let_the_worker_want_the_state_lock
+
+    with caplog.at_level(logging.WARNING, logger='portalocker.redis'):
+        outcome: list[object] = _acquire_on_a_thread_of_its_own(lock)
+
+    assert watch.timed_out == 0
+    assert len(outcome) == 1
+    assert isinstance(outcome[0], exceptions.AlreadyLocked)
+    assert watch.handled == [error]
+    logged: list[logging.LogRecord] = _warnings(caplog)
+    assert len(logged) == 1
+    assert 'worker failed while waiting' in logged[0].getMessage()
+    assert _logged_error(logged[0]) is error
+    assert lock._lock_state is redis._LockState.IDLE
+    assert lock.fence_token is None
+    assert lock.thread is None
+    assert lock.pubsub is None
+    assert _other_client(pool).pubsub_numsub(lock.channel) == [
+        (lock.channel, 0)
+    ]
+    assert _confirm_state(lock) == (None, None)
+
+
+def test_error_out_of_a_replaced_handler_leaves_acquire(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A replaced handler that raises does so on the acquiring thread.
+
+    While the worker called the handler, its error stayed on the worker
+    thread and the attempt failed when the budget of the confirm was
+    gone. The handler is now called on the thread that calls
+    ``acquire``, so its error leaves ``acquire`` at once, with the
+    error of the hook as its context. The rollback of ``acquire`` runs
+    first: the lock is idle, without a worker and without a subscriber.
+    """
+    watch: _Watch = _Watch()
+    watch.hold_ping = True
+    error: RuntimeError = RuntimeError('the hook broke')
+    watch.hook_error = error
+    pool: ConnectionPool = _watched_pool(monkeypatch, watch)
+    lock: _WatchedRedisLock = _watched_lock(
+        pool,
+        watch,
+        _BrokenHandlerRedisLock,
+    )
+
+    with pytest.raises(ValueError, match='the handler broke') as caught:
+        lock.acquire(timeout=0)
+
+    assert caught.value.__context__ is error
+    assert watch.handled == [error]
+    assert lock._lock_state is redis._LockState.IDLE
+    assert lock.fence_token is None
+    assert lock.thread is None
+    assert lock.pubsub is None
+    assert lock.get_connection().pubsub_numsub(lock.channel) == [
+        (lock.channel, 0)
+    ]
+    assert _confirm_state(lock) == (None, None)
 
 
 def test_error_out_of_the_hook_after_a_release_is_logged_and_recorded_nowhere(
@@ -747,7 +973,7 @@ def test_error_out_of_the_hook_after_a_release_is_logged_and_recorded_nowhere(
     [False, True],
     ids=['no-interrupt-on-lost', 'interrupt-on-lost'],
 )
-def test_error_out_of_the_hook_after_a_re_acquire_leaves_the_new_hold_alone(
+def test_error_out_of_the_hook_after_a_re_acquire_is_no_loss_of_the_new_hold(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
     interrupt_on_lost: bool,
@@ -762,10 +988,14 @@ def test_error_out_of_the_hook_after_a_re_acquire_leaves_the_new_hold_alone(
     logged as a warning with its traceback.
 
     The first attempt then ends as abandoned, and its teardown takes
-    the subscription of the second thread down with it. The teardown
-    did the same before the hook moved to this thread, for a second
-    thread that got in right before the ping of the confirm was
-    published, and it is left as it is here.
+    the subscription of the second thread down with it, so the lock is
+    idle in the end. On d26c6f7 the hold of the second thread survives
+    this interleaving: the hook ran on the worker, the release of the
+    second thread joined that worker, and the second thread acquired
+    after the first attempt was over. The teardown itself is the one of
+    d26c6f7, which takes the new hold down as well when the second
+    thread gets in right before the ping of the confirm is published,
+    and it is left as it is here.
     """
     interrupts: list[bool] = []
     monkeypatch.setattr(
@@ -834,7 +1064,9 @@ def test_error_out_of_the_hook_after_a_re_acquire_leaves_the_new_hold_alone(
     assert _logged_error(logged[0]) is error
     assert lock._lost_error is None
     assert not _lost(lock)
-    # The teardown of the abandoned first attempt, as before the change.
+    # The abandoned first attempt tears the new hold down. On d26c6f7
+    # the lock is held with token 2 here, because the second thread
+    # got in after the first attempt had ended.
     assert lock._lock_state is redis._LockState.IDLE
     assert lock.fence_token is None
     assert lock.thread is None
