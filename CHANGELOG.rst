@@ -169,16 +169,30 @@ Unreleased:
    waits than the client has seen at once, a hold after a client's
    ``BlockingConnectionPool`` was assigned another limit, wait or queue
    class, and every hold of a lock that builds its own connection. The
-   lock's worker thread publishes that reply through the connection the
-   lock sends its commands on: the client's, or the one the lock built.
-   When the pool of that connection has no idle connection at that
-   moment, because the acquiring thread has its only one out, the pool
-   builds a second one inside the wait as well, and an attempt whose
-   build takes longer than the wait fails. A ``ConnectionPool`` that is
-   at its ``max_connections`` at that moment, as one with a limit of 1
-   is, builds none: the publish gets the pool's error and the attempt
-   fails, whatever a build takes. An attempt lost either way is one that
-   4.4.2, which had no such reply, did not lose. When an error leaves
+   thread that called ``acquire`` publishes that reply, once the PUBLISH
+   of its ping has returned, through the connection the lock sends its
+   commands on: the client's, or the one the lock built. A confirm so
+   takes one connection of that pool at a time, and a
+   ``ConnectionPool`` with ``max_connections=1`` grants a fenced
+   acquire of a free channel and has its connection back when
+   ``acquire`` returns, as on 4.4.2. For that one ping
+   ``channel_handler`` runs on the thread that called ``acquire``, also
+   in a subclass that replaced it, and for every other message on the
+   lock's worker thread. It runs at most once for that ping, because a
+   confirm whose attempt has ended does not answer it. An ``Exception``
+   it raises there fails the attempt, as it did on the worker thread,
+   and a ``KeyboardInterrupt`` or ``SystemExit`` raised there leaves
+   ``acquire``. When another thread released the lock through the same
+   object while the hook ran, that ``Exception`` is logged as a warning
+   and recorded nowhere, so it is never taken for the loss of a later
+   hold. Both PUBLISH commands run inside the wait and
+   ``unavailable_timeout`` interrupts neither: an attempt whose second
+   PUBLISH returns after the wait fails, although its reply was
+   delivered. While either is in flight, the pool of a client with
+   ``max_connections=1`` has no connection for the worker thread, and a
+   ping of another client that arrives in that moment gets the pool's
+   error instead of a reply, which fails the attempt. 4.4.2 had no
+   confirm and so no such moment. When an error leaves
    ``acquire`` from inside the confirm of a fenced grant,
    ``fence_token`` is ``None`` afterwards: the token that was drawn for
    the grant is the token of no hold. While the confirm waits, the

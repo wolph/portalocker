@@ -762,10 +762,10 @@ def test_error_out_of_the_hook_after_a_re_acquire_leaves_the_new_hold_alone(
     logged as a warning with its traceback.
 
     The first attempt then ends as abandoned, and its teardown takes
-    the subscription of the second thread down with it. That is what
-    it did before the hook moved to this thread, whenever a second
-    thread got in at another point of the confirm, and it is left as
-    it is here.
+    the subscription of the second thread down with it. The teardown
+    did the same before the hook moved to this thread, for a second
+    thread that got in right before the ping of the confirm was
+    published, and it is left as it is here.
     """
     interrupts: list[bool] = []
     monkeypatch.setattr(
