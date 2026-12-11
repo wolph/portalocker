@@ -655,6 +655,18 @@ def _idle_pubsub() -> client.PubSub:
     return typing.cast('client.PubSub', _IdlePubSub())
 
 
+def _pubsub_of(connection: client.Redis) -> client.PubSub:
+    """Typed wrapper for `Redis.pubsub()`.
+
+    redis-py annotates the method from 8.2 on. The call goes through a
+    name typed ``Any``, which needs no ignore before that release and
+    leaves no redundant cast after it.
+    """
+    untyped: typing.Any = typing.cast('typing.Any', connection)
+    pubsub: client.PubSub = untyped.pubsub()
+    return pubsub
+
+
 class _AliveWorkerThread:
     """Stand-in worker thread that reports itself alive.
 
@@ -4365,9 +4377,9 @@ def test_pubsub_worker_run_routes_escaped_error_to_handler(
     )
 
     handled: list[BaseException] = []
-    pubsub: client.PubSub = fakeredis.FakeStrictRedis(
-        decode_responses=True
-    ).pubsub()  # type: ignore[no-untyped-call]
+    pubsub: client.PubSub = _pubsub_of(
+        fakeredis.FakeStrictRedis(decode_responses=True)
+    )
     worker: redis.PubSubWorkerThread = redis.PubSubWorkerThread(
         pubsub,
         sleep_time=0.01,
@@ -4394,9 +4406,9 @@ def test_pubsub_worker_read_loop_reraises_without_handler(
     covers direct construction without one.
     """
     failure: RuntimeError = RuntimeError('connection dropped')
-    pubsub: client.PubSub = fakeredis.FakeStrictRedis(
-        decode_responses=True
-    ).pubsub()  # type: ignore[no-untyped-call]
+    pubsub: client.PubSub = _pubsub_of(
+        fakeredis.FakeStrictRedis(decode_responses=True)
+    )
 
     def broken_get_message(
         *args: typing.Any,
@@ -4436,9 +4448,9 @@ def test_pubsub_worker_run_reraises_without_handler(
         broken_reader,
     )
 
-    pubsub: client.PubSub = fakeredis.FakeStrictRedis(
-        decode_responses=True
-    ).pubsub()  # type: ignore[no-untyped-call]
+    pubsub: client.PubSub = _pubsub_of(
+        fakeredis.FakeStrictRedis(decode_responses=True)
+    )
     worker: redis.PubSubWorkerThread = redis.PubSubWorkerThread(
         pubsub,
         sleep_time=0.01,

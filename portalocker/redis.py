@@ -1239,13 +1239,20 @@ class PubSubWorkerThread(redis.client.PubSubWorkerThread):
         self._stop_requested = threading.Event()
         self._tick = tick
 
-    def stop(self) -> None:
+    def stop(self, timeout: float | None = None) -> None:
         """Ask the read loop to end after its current read.
 
         Safe to call at any point in the thread's life, including before
         `run` started and after it ended. The loop closes the pubsub on
         its way out, which disconnects the subscription socket.
+
+        Args:
+            timeout: Accepted because redis-py 8.2 added it to
+                ``PubSubWorkerThread.stop``, where it bounds a join.
+                This method never waits for the thread, with or
+                without a value, so it has nothing to bound.
         """
+        del timeout  # Part of the redis-py 8.2 signature only.
         self._stop_requested.set()
 
     def run(self) -> None:
@@ -1967,11 +1974,15 @@ class RedisLock(utils.LockBase['RedisLock']):
         self,
         connection: redis.client.Redis,
     ) -> redis.client.PubSub:
-        """Typed wrapper, `Redis.pubsub()` is unannotated in redis-py."""
-        return typing.cast(
-            'redis.client.PubSub',
-            connection.pubsub(),  # type: ignore[no-untyped-call]
-        )
+        """Typed wrapper for `Redis.pubsub()`.
+
+        redis-py annotates the method from 8.2 on. The call goes
+        through a name typed ``Any``, which needs no ignore before that
+        release and leaves no redundant cast after it.
+        """
+        untyped: typing.Any = typing.cast('typing.Any', connection)
+        pubsub: redis.client.PubSub = untyped.pubsub()
+        return pubsub
 
     def _fork_reinit_locks(
         self,

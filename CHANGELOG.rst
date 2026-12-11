@@ -263,6 +263,9 @@ Unreleased:
    filehandle and can release the original's slot.
  * Private slot attributes declared by semaphore subclasses, including
    inherited private slots, survive pickle and copy operations.
+ * ``PubSubWorkerThread.stop`` accepts the ``timeout`` argument that
+   redis-py 8.2 added to the method it overrides. It returns without
+   waiting for the thread, as before, whatever the value.
 
 4.4.2:
 

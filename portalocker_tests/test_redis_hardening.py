@@ -546,10 +546,7 @@ def test_silent_foreign_subscriber_is_reported_once_per_acquire(
 ) -> None:
     """A short probe the reaper cannot explain logs one warning."""
     channel: str = str(random.random())
-    foreign: client.PubSub = typing.cast(
-        'client.PubSub',
-        redis_connection().pubsub(),  # type: ignore[no-untyped-call]
-    )
+    foreign: client.PubSub = _shared._pubsub_of(redis_connection())
     foreign.subscribe(channel)
     assert _wait_for(
         lambda: foreign.get_message(timeout=0.01) is not None,
@@ -641,10 +638,7 @@ def test_self_check_rejects_forged_echo(
         interrupt_on_lost=False,
     )
     forger_connection: client.Redis = redis_connection()
-    forger: client.PubSub = typing.cast(
-        'client.PubSub',
-        forger_connection.pubsub(),  # type: ignore[no-untyped-call]
-    )
+    forger: client.PubSub = _shared._pubsub_of(forger_connection)
     forger.psubscribe(f'{channel}')
     stop = threading.Event()
 
@@ -1139,10 +1133,7 @@ def _forger(
     """
     forger_connection: client.Redis = connection_factory()
     raw_connection: typing.Any = connection_factory()
-    forger: client.PubSub = typing.cast(
-        'client.PubSub',
-        forger_connection.pubsub(),  # type: ignore[no-untyped-call]
-    )
+    forger: client.PubSub = _shared._pubsub_of(forger_connection)
     forger.subscribe(channel)
     stop = threading.Event()
 
