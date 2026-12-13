@@ -1673,10 +1673,41 @@ def test_redis_drain_probe_replies_grace_poll_collects_in_flight() -> None:
 
     assert sorted(holders) == ['holder-a', 'holder-b', 'holder-c']
     grace: float = redis._PROBE_REPLY_GRACE
-    # Reaching the expected count no longer ends the pass: the buffer
-    # is emptied and one grace poll spent so a surplus reply already in
-    # flight (a forged fill) is seen rather than left unread.
-    assert pubsub.timeouts == [0.1, 0, grace, 0, grace, 0, grace]
+    # Once the expected count is in, the buffer is emptied at timeout
+    # zero and no grace poll follows.
+    assert pubsub.timeouts == [0.1, 0, grace, 0, grace, 0]
+
+
+def test_redis_drain_probe_replies_waits_no_more_after_the_count() -> None:
+    """A probe whose replies are all in does not wait for one more.
+
+    4.4.2 ended the pass at the expected count. Reading on for a
+    surplus reply with a grace poll made every probe about twice as
+    long, and two writers contending for one channel then took a
+    second or more to elect four times as often, because a writer that
+    backs off in the middle of a longer probe invalidates it. The
+    buffer is still emptied, so a surplus reply that is already there
+    makes the probe inconclusive.
+    """
+    lock: redis.RedisLock = redis.RedisLock(str(random.random()))
+    pubsub: _ScriptedPubSub = _ScriptedPubSub(
+        [
+            _probe_reply('holder-a'),
+            _probe_reply('holder-b'),
+        ]
+    )
+    holders: dict[str, redis.RedisLockHolder] = {}
+
+    trusted: bool = lock._drain_probe_replies(
+        typing.cast('client.PubSub', pubsub),
+        holders,
+        expected_subscribers=2,
+        check_interval=0.1,
+    )
+
+    assert trusted
+    assert sorted(holders) == ['holder-a', 'holder-b']
+    assert pubsub.timeouts == [0.1, 0, 0]
 
 
 def test_redis_drain_probe_replies_grace_poll_miss_ends_the_pass() -> None:

@@ -82,10 +82,12 @@ Unreleased:
    nested, or over the bound) as one exclusive holder named
    ``legacy-<n>``. 4.4.2 did so for a frame that arrived before the
    holder's reply, unless it raised ``UnicodeDecodeError`` or
-   ``RecursionError`` out of ``probe``, and a frame that arrives after
-   that reply is counted now as well, because the probe reads on. A
-   probe whose first reply is such a frame does not list the real
-   holder, which 4.4.2 did not either.
+   ``RecursionError`` out of ``probe``, and a frame that is already
+   buffered after that reply is counted now as well, because the probe
+   empties the buffer. Once every expected reply is in, the probe waits
+   for nothing more, as on 4.4.2, so a surplus or hostile reply that is
+   still on its way is not seen. A probe whose first reply is such a
+   frame does not list the real holder, which 4.4.2 did not either.
    A client that can publish on the server can still get a forged reply
    in ahead of the real one now and then, so the forged-reply checks
    narrow that attack and do not close it.
