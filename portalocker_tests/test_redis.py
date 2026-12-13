@@ -1682,8 +1682,9 @@ def test_redis_drain_probe_replies_waits_no_more_after_the_count() -> None:
     """A probe whose replies are all in does not wait for one more.
 
     4.4.2 ended the pass at the expected count. Reading on for a
-    surplus reply with a grace poll made every probe about twice as
-    long, and two writers contending for one channel then took a
+    surplus reply with a grace poll made every probe longer (a few ms
+    on fakeredis instead of well under one), and two writers contending
+    for one channel then took a
     second or more to elect four times as often, because a writer that
     backs off in the middle of a longer probe invalidates it. The
     buffer is still emptied, so a surplus reply that is already there

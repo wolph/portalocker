@@ -162,7 +162,8 @@ REDIS_LOCK_PROTOCOL_VERSION = 1
 #: `RedisLock._drain_probe_replies` polls once with this timeout before
 #: giving the pass up, so a reply a few milliseconds behind its
 #: predecessor is collected in the same pass instead of after a full
-#: jittered drain interval (#145).
+#: jittered drain interval (#145). Only while replies are still
+#: missing: once the expected count is in, the pass waits no more.
 _PROBE_REPLY_GRACE = 0.005
 #: Fixed part of the largest frame, in characters, the ping handler and
 #: the reply parser will try to decode. A protocol record is a few
@@ -174,9 +175,9 @@ _PROBE_REPLY_GRACE = 0.005
 _MAX_FRAME_CHARS = 4096
 #: Frames one drain pass of `RedisLock._drain_probe_replies` reads past
 #: the expected subscriber count before giving the pass up. The pass
-#: keeps reading once the count is reached so a surplus reply already in
-#: flight is seen, but a flood of frames on the response channel must
-#: not keep it reading forever.
+#: keeps reading the buffer once the count is reached so a surplus reply
+#: that has already arrived is seen, but a flood of frames on the
+#: response channel must not keep it reading forever.
 _SURPLUS_DRAIN_FRAMES = 16
 #: Frames `RedisLock._await_self_check_frame` services from the held
 #: subscription per polling interval. One read per interval let a
@@ -3876,7 +3877,8 @@ class RedisLock(utils.LockBase['RedisLock']):
                 and extended in place. The number of legacy entries in
                 it doubles as the index for the next synthetic
                 ``legacy-<n>`` id.
-            expected_subscribers: Reply count at which draining stops.
+            expected_subscribers: Reply count after which the drain
+                only empties the buffer and waits no more.
             check_interval: Seconds the first read may wait for a reply.
                 Also caps the grace poll, so a zero interval keeps the
                 drain strictly non-blocking after the first read.
