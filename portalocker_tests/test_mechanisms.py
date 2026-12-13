@@ -43,11 +43,16 @@ def test_locker_mechanism(tmpdir, locker):
             lockf = None
 
         if lockf is not None and locker is lockf:
-            portalocker.Lock(
+            # Released again, so the handle is closed here instead of by
+            # the garbage collector, which on PyPy runs during a later
+            # test and fails that one with a ResourceWarning.
+            second: portalocker.Lock = portalocker.Lock(
                 tmpfile,
                 'r+',
                 flags=LockFlags.EXCLUSIVE | LockFlags.NON_BLOCKING,
-            ).acquire(timeout=0.1)
+            )
+            second.acquire(timeout=0.1)
+            second.release()
         # But with other lock methods we can't
         else:
             with pytest.raises(portalocker.LockException):

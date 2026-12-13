@@ -258,6 +258,66 @@ def test_copy_of_subclass_without_base_init() -> None:
     assert isinstance(restored._state_lock, type(threading.RLock()))
 
 
+class _SetstateOnlySemaphore(portalocker.NamedBoundedSemaphore):
+    """Restores its own state and leaves ``__getstate__`` to the base."""
+
+    restored: bool = False
+
+    def __setstate__(self, state: dict[str, typing.Any]) -> None:
+        vars(self).update(state)
+        self.restored = True
+
+
+@pytest.mark.parametrize('method', ['copy', 'deepcopy', 'pickle'])
+def test_twin_of_a_setstate_only_subclass_is_usable(
+    tmp_path: pathlib.Path,
+    method: str,
+) -> None:
+    """A subclass ``__setstate__`` that skips the base still gets a twin.
+
+    4.4.2 handed such a hook the whole ``__dict__``, thread lock
+    included, so ``copy.copy`` returned a working twin. The base
+    ``__getstate__`` leaves the thread lock out, and the twin makes its
+    own on first use.
+    """
+    original: _SetstateOnlySemaphore = _SetstateOnlySemaphore(
+        1, name='setstate-only', directory=str(tmp_path), timeout=0
+    )
+    twin: utils.BoundedSemaphore = restore(original, method)
+    assert isinstance(twin, _SetstateOnlySemaphore)
+    assert twin.restored
+    assert '_state_lock' not in vars(twin)
+
+    held: utils.Lock | None = twin.acquire()
+    assert held is not None
+    assert twin._state_lock is not original._state_lock
+    assert twin in utils._live_locks
+    with pytest.raises(portalocker.AlreadyLocked):
+        original.acquire()
+    twin.release()
+    assert twin.lock is None
+    assert original.acquire() is not None
+    original.release()
+
+
+def test_twin_of_a_setstate_only_subclass_releases_before_acquiring(
+    tmp_path: pathlib.Path,
+) -> None:
+    """``release`` on a twin that never acquired stays the no-op it was."""
+    original: _SetstateOnlySemaphore = _SetstateOnlySemaphore(
+        1, name='setstate-only', directory=str(tmp_path), timeout=0
+    )
+    twin: _SetstateOnlySemaphore = copy.copy(original)
+
+    twin.release()
+
+    assert twin.lock is None
+    assert twin in utils._live_locks
+    state_lock: threading.RLock = twin._state_lock
+    twin.release()
+    assert twin._state_lock is state_lock
+
+
 class _UnassignedSlotSemaphore(portalocker.BoundedSemaphore):
     __slots__ = 'unset'
 

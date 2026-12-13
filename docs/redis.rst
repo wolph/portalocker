@@ -58,6 +58,17 @@ protection holds once every writer on a channel runs 4.2 or later, with
 handover delayed by that one probe round when a newcomer's reply raced
 the incumbent's election.
 
+Releases after 4.4.2 add one more optional key, ``nonce``. The ping a
+holder publishes to check itself carries a random one, both for a
+self-check (see `Self-checking a held lock`_) and for the confirm that
+follows a fencing token (see `Fencing tokens`_), and the built-in reply
+to such a ping repeats it. An ordinary probe ping carries none. The
+record keeps protocol version 1 here too: a 4.4.2 holder ignores the key
+in a ping and sends a reply without it, and a reply without it is a
+valid reply. A ping contains the lock's channel name, so a frame is only
+read up to 4096 characters plus the length of that name as JSON escapes
+it, and anything longer is dropped as somebody else's traffic.
+
 A promotion is also verified after the fact. A reply is a snapshot, so
 a probe can miss a peer's promotion by milliseconds - most easily the
 uncontended fast path, which promotes on a bare subscriber count
@@ -174,6 +185,19 @@ pools the derivation cannot clone (Sentinel, cluster, custom pool
 classes) pass ``subscription_connection_factory`` to build that client
 themselves.
 
+The replies to a probe and to a self-check ping are read on a second
+private client, built once per lock from the command connection's pool
+and closed by ``release``. It decodes with
+``encoding_errors='replace'``, so a reply that is not UTF-8 is dropped
+instead of breaking the read. In 4.4.2 those replies were read through
+``connection.pubsub()`` of the connection you supplied, which the lock
+no longer calls for them: a wrapper that counts or replaces ``pubsub()``
+does not see the response subscriptions, and a bare ``MagicMock()``
+connection with a scripted ``pubsub()`` no longer answers
+`RedisLock.probe`, while ``MagicMock(spec=redis.Redis)`` still does.
+A connection whose pool cannot be cloned falls back to the 4.4.2
+behaviour and reads the replies on the command connection itself.
+
 The same lifecycle is observable end to end without a real server, by
 pointing the connection `RedisLock` would normally build at a `fakeredis`
 server instead of a real one:
@@ -284,7 +308,11 @@ Connection settings and older holders need care:
   bypasses the retry policy. If you need RESP3 on the subscription,
   supply ``subscription_connection_factory`` and disable maintenance
   notifications yourself. The factory must yield a client whose
-  connections do not retry or reconnect.
+  connections do not retry or reconnect, and one that decodes with
+  ``encoding_errors='replace'``: with strict decoding, redis-py raises
+  inside the worker's read on the first non-UTF-8 frame anybody
+  publishes to the channel, and that read error is a loss. The client
+  the lock derives itself is configured that way.
 - A holder running portalocker 4.1 or older still resubscribes
   silently after a kill, so the loss guarantee covers a channel only
   once every participant on it runs 4.2 or later.
@@ -300,7 +328,31 @@ Connection settings and older holders need care:
   drops the child's local references. The network teardown is skipped
   outside the subscribing process, because an UNSUBSCRIBE over the
   inherited socket would silently revoke the parent's lock. A child
-  that needs the lock must build its own instance.
+  that needs the lock must build its own instance. The child's copy
+  also draws its own ``holder_id`` the moment the fork completes, so a
+  forked sibling that does subscribe is a distinct holder on the wire
+  instead of passing as the parent.
+- A held lock cannot be copied: ``copy.copy`` and ``copy.deepcopy``
+  raise ``TypeError`` while a lock is active, because a shallow twin
+  shared the subscription and its ``release`` or garbage collection
+  revoked the original's lock without a loss signal. An idle lock
+  copies into an independent idle lock with its own ``holder_id`` and
+  its own thread locks, where 4.4.2 handed the copy the original's
+  ``holder_id``. The copy shares a connection you supplied and never
+  one the lock created. ``copy.deepcopy`` copies the configuration as
+  well, so the twin has its own ``redis_kwargs``, where ``copy.copy``
+  shares them with the original.
+  Pickling a ``RedisLock`` fails in every state, because its state
+  holds thread locks. The error is pickle's own: ``TypeError``, or
+  ``pickle.PicklingError`` from protocols 0 and 1 on Python 3.10.
+  A subclass that defines its own ``__getstate__`` and ``__setstate__``
+  decides for itself what travels. It pickles as it did in 4.4.2, in
+  every lock state, and a copy goes through the same two methods, with
+  ``copy.deepcopy`` deep-copying the state in between. The refusal
+  while active and the new ``holder_id`` apply to such a subclass too.
+  A subclass that defines its own ``__reduce__`` or ``__reduce_ex__``
+  is pickled and copied through that method and nothing else, held or
+  idle, as in 4.4.2: what the method builds is the copy.
 
 After revocation, a new holder can acquire while the old holder still
 runs. Observing the loss and stopping application work are separate steps,
@@ -334,6 +386,15 @@ like any other: it is classified as a connection loss, with
 :class:`~portalocker.redis.RedisLockSelfCheckError` as the
 ``__cause__`` of the :class:`~portalocker.exceptions.LockLostError`,
 and every loss channel from `Losing a lock`_ fires identically.
+
+The ping of a check carries a random ``nonce``. A reply with this
+holder's id only counts once the held subscription itself delivered the
+ping with that nonce, so a reply another client forges on the response
+channel cannot pass the check for a subscription that delivers nothing.
+The lock notes the nonce before it calls ``channel_handler``, and the
+reply does not have to repeat it, so a subclass that replaces
+``channel_handler`` and publishes its own record keeps passing the
+check.
 
 Staging the failure without a real network partition means breaking
 the delivery path while keeping the socket healthy, which is exactly
@@ -454,6 +515,22 @@ What the flag signs you up for, stated plainly:
   costs one attempt like any other blip, while a fence key of the
   wrong type raises immediately instead of burning the timeout. With
   fencing enabled the lock is never reported held without a token.
+- A token is only kept when the subscription outlived the ``INCR``.
+  The ``INCR`` runs on the command connection and says nothing about
+  the subscription that is the lock, so right after it the writer
+  publishes a liveness ping on that same connection and requires its
+  own echo back through the held subscription within
+  ``unavailable_timeout``. Redis runs one connection's commands in
+  order, so the echo proves the subscription existed when the token
+  was drawn, and a holder whose subscription died in the window
+  between the confirm probe and the ``INCR`` abandons the attempt
+  instead of out-tokening the writer that replaced it. One ping round
+  trip per fenced exclusive grant is the cost.
+- Every fencing writer on a channel must use the same logical Redis
+  database. Pub/sub is database-agnostic, so the channel (and the
+  lock) is shared across ``db`` numbers, while the counter key lives
+  in the database the command connection selected: writers on
+  different databases would share the lock but not the token order.
 
 Crashed holders
 -----------------
@@ -504,6 +581,22 @@ question and leave the reaping to `RedisLock.acquire`.
 `portalocker_tests/test_redis.py`. Against `fakeredis`, the internal
 cleanup helper is monkeypatched to a no-op so the rest of the contention
 logic can still be tested without it.
+
+Reaping only reaches subscribers that are named like holders. Any Redis
+client can ``SUBSCRIBE`` to the lock channel without ever answering a
+ping, and such a subscriber is counted by ``PUBSUB NUMSUB`` while no
+``CLIENT LIST`` entry can be attributed to it, so every exclusive
+acquire on that channel stays inconclusive until the subscriber leaves.
+The lock cannot repair that; it logs a warning once per acquire naming
+the channel and the number of unidentified subscribers, and the acquire
+ends in ``AlreadyLocked`` when its timeout runs out. Likewise, a client
+that publishes forged records on the response channels makes every
+probe inconclusive (a reply set with more distinct ids than counted
+subscribers, or two different records for one id, is never acted on).
+The fix is on the server: reserve the lock channel and its
+``<channel>-*`` response channels for portalocker clients with Redis ACL
+channel permissions, and treat anybody who may publish on them as a
+lock participant.
 
 Testing against fakeredis
 ----------------------------

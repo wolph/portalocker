@@ -1,12 +1,314 @@
 Unreleased:
 
+ * The default ``directory`` of ``BoundedSemaphore`` and
+   ``NamedBoundedSemaphore`` is now a private per-user directory under
+   the system temporary directory (``portalocker-<uid>``, mode ``0700``,
+   on POSIX), created on the first acquire and refused when another user
+   owns it or a symlink sits at its path. The slot names are
+   predictable, so the shared temporary directory let any local user
+   create or lock them in advance. A process on 4.4.2 and one on this
+   release no longer share default-directory slots: pass both the same
+   explicit ``directory`` during a mixed upgrade. Windows keeps the
+   per-user temporary directory. Found by a security audit.
+ * What code that relied on the old default directory can notice: the
+   directory does not exist until the first acquire, so code that opens
+   the paths from ``get_filenames()`` itself gets ``FileNotFoundError``
+   before that. An existing ``portalocker-<uid>`` directory of the same
+   user is tightened to mode ``0700`` and keeps its files. The default
+   follows ``tempfile.gettempdir()`` when the semaphore is constructed
+   instead of when ``portalocker`` is imported, and ``directory=None``
+   selects it, where 4.4.2 raised ``TypeError`` at acquire. Any other
+   ``directory``, passed to the constructor or assigned afterwards, is
+   used as it is, as on 4.4.2. Only a semaphore that is handed
+   ``<tmp>/portalocker-<uid>`` itself, as the string the library
+   computes, gets the treatment of the default. Another spelling of that
+   path (a ``pathlib.Path``, a trailing slash, the real path behind a
+   symlinked temporary directory) is an ordinary directory and has to
+   exist, which it does after the first acquire of any semaphore on the
+   default.
+ * ``PidFileLock`` writes its PID through a random, exclusively created
+   ``.portalocker.<hex>.tmp`` file instead of the predictable
+   ``<filename>.<pid>.tmp``. ``read_pid`` reads at most 64 bytes and
+   only from a regular file, so a FIFO or device at the pid path reads
+   as ``None`` instead of blocking, and so does a pid file longer than
+   64 bytes. A symlink at the pid path is still followed. The temporary
+   name is 32 bytes long whatever the pid file is called, so a pid file
+   with a short name in a directory within 34 bytes of the path limit no
+   longer fits, and a name of 246 to 250 bytes now does.
+ * ``open_atomic`` publishes the inode it wrote, refuses with
+   ``OSError(ESTALE)`` when its temporary name was swapped underneath
+   it, and never leaves a swapped destination in place. The body has to
+   write through the handle or to the temporary file in place: a body
+   that replaces ``fh.name`` itself (``os.replace``, ``shutil.move``, a
+   tool that saves by rename) is refused with the same error, where
+   4.4.2 published the replacement. The file is synchronised through
+   the descriptor it was written on instead of reopened by name, so a
+   body that closes the handle and then makes the file unreadable is
+   published, where 4.4.2 raised ``PermissionError``.
+ * ``open_atomic`` refuses a destination that is a symlink it cannot
+   resolve (dangling, a loop, or behind a directory it may not search)
+   on entry, before the body runs, instead of running the body and
+   leaving one temporary file behind per attempt. The
+   ``FileExistsError`` names the destination in ``filename``, where the
+   publication named the temporary file there and the destination in
+   ``filename2``.
+ * An ``acquire`` interrupted between taking the operating system lock
+   and recording the handle rolls the lock back instead of stranding it.
+   ``RLock`` counts an acquire in the step that records the handle, so a
+   subclass that calls ``Lock.acquire`` itself and then increments the
+   private ``_acquire_count`` counts twice and keeps the lock after its
+   ``with`` block.
+ * The version fallback that reads ``pyproject.toml`` from a source
+   checkout is bounded to 64 KiB, never blocks on a FIFO and accepts
+   only a ``[project]`` table named ``portalocker``. It reads the file
+   line by line instead of through ``Path.read_text``, and a form feed
+   or a Unicode line separator (U+0085, U+2028, U+2029) inside a comment
+   or a string counts as the end of a line, so a file with one of those
+   in front of the version can read as ``0.0.0``. ``python -m
+   portalocker combine`` bakes the version into the combined file.
+ * ``RedisLock`` ignores hostile pubsub frames (non-UTF-8, deeply
+   nested, or longer than 4096 characters plus the lock's own
+   JSON-escaped channel name, counted in bytes on a connection that
+   does not decode responses) instead of losing every holder to one,
+   treats forged or conflicting probe replies as inconclusive, confirms
+   a fenced grant through its own subscription, warns once per acquire
+   about a silent foreign subscriber, refuses to copy while held
+   (unless a subclass copies through its own ``__reduce__`` or
+   ``__reduce_ex__``) and gives a forked child its own ``holder_id``.
+   Probe and self-check replies are read on a client that decodes with
+   replacement, so one hostile byte on a response channel no longer
+   reaps a healthy holder.
+   A probe counts every reply it cannot parse (no UTF-8, deeply
+   nested, or over the bound) as one exclusive holder named
+   ``legacy-<n>``. 4.4.2 did so for a frame that arrived before the
+   holder's reply, unless it raised ``UnicodeDecodeError`` or
+   ``RecursionError`` out of ``probe``, and a frame that arrives after
+   that reply is counted now as well, because the probe reads on. A
+   probe whose first reply is such a frame does not list the real
+   holder, which 4.4.2 did not either.
+   A client that can publish on the server can still get a forged reply
+   in ahead of the real one now and then, so the forged-reply checks
+   narrow that attack and do not close it.
+ * What code built on ``RedisLock`` can notice: ``copy.copy`` and
+   ``copy.deepcopy`` of an idle lock return an independent lock with its
+   own ``holder_id``, where 4.4.2 gave a shallow copy the original's
+   ``holder_id`` and raised ``TypeError`` from ``deepcopy``. A deep copy
+   copies the configuration with it, callables such as ``on_lost`` that
+   are not plain functions included, and shares only a connection the
+   caller supplied. The pings of a self-check and of a fenced-grant
+   confirm carry a ``nonce`` that the reply repeats, and the protocol
+   version stays 1. The callback in ``lock.pubsub.channels[channel]`` is
+   a private method that calls ``channel_handler``, so a subclass that
+   replaces ``channel_handler`` keeps working. Replies are read on a
+   private client derived from the connection pool and kept outside the
+   instance dictionary, so a bare ``MagicMock()`` connection with a
+   scripted ``pubsub()`` no longer answers ``probe``, while
+   ``MagicMock(spec=redis.Redis)`` still does, and ``vars(lock)`` does
+   not contain that client. ``RedisLock`` has no attribute for the
+   client either, so a subclass that keeps something of its own in an
+   attribute named ``_response_client`` finds it untouched. A
+   contended ``acquire`` takes a few milliseconds longer, because a
+   drain pass reads on after the expected replies arrived.
+ * What a subclass of ``RedisLock`` can notice in a copy or a pickle:
+   a subclass with its own ``__getstate__`` and ``__setstate__`` is
+   copied through them and pickles in every lock state as on 4.4.2, but
+   a copy of it while held raises ``TypeError`` like the base class. A
+   subclass with its own ``__reduce__`` or ``__reduce_ex__`` is copied
+   and pickled through that method alone, held or idle, as on 4.4.2.
+   Only a hook the class defines counts for a copy: a ``__reduce_ex__``
+   assigned on one instance, or on Python 3.10 a ``__getstate__`` that
+   only ``__getattr__`` supplies, is still used by ``pickle`` and no
+   longer by ``copy.copy`` and ``copy.deepcopy``. A lock unpickled from
+   a subclass with state hooks carries the ``holder_id`` of the lock it
+   was made from, as on 4.4.2. While that original holds the lock,
+   ``probe`` on the unpickled one raises ``LockException`` where 4.4.2
+   reported one holder, because a reply that names the prober's own
+   ``holder_id`` in another mode counts as conflicting. The same holds
+   for a copy of a lock whose class supplies ``holder_id`` through a
+   property that stores it under another name: the copy keeps the
+   original's ``holder_id``, as on 4.4.2, and ``probe`` on it raises
+   ``LockException`` while the original holds. A copy restored from a
+   ``__getstate__`` that leaves out the lock's thread locks, in a class
+   without ``__setstate__``, could not acquire or release on 4.4.2
+   either, and ``probe`` on it now raises ``AttributeError`` as well
+   when the channel has a subscriber to ask. A class that has a slot
+   in a parent class under the name of one of the lock's per-holder
+   attributes, such as ``holder_id``, sets a class attribute of the
+   same name, and leaves the name out of its state hooks gets a copy
+   with a fresh value for that name in its instance dictionary, where
+   4.4.2 left the class attribute to answer. The fork hook reaches a
+   lock whose constructor ran, and a copy made by the library's own
+   copy code that has both thread locks in its instance dictionary,
+   and keeps them in a set. It does not reach a lock that came about
+   without the constructor: one unpickled, one copied through a
+   subclass's own reduce hook, or one built without the base
+   constructor. Nor does it reach a copy of a lock whose class cannot
+   be hashed (``__eq__`` without ``__hash__``), a copy that lacks a
+   thread lock or keeps one in a slot, or a lock that compares equal
+   to one the set already holds, copied or not. Such a lock keeps its
+   ``holder_id`` in a forked child, as every lock did on 4.4.2.
+ * What code that changes how a ``RedisLock`` answers pings can notice:
+   ``channel_handler`` is looked up for every message, so a handler
+   assigned to the instance after ``acquire`` takes effect, where 4.4.2
+   kept the one it subscribed with. A callback registered directly on
+   ``lock.pubsub`` instead of through ``channel_handler`` is invisible
+   to the self-check, so with ``self_check_interval`` set such a lock
+   reports itself lost. A fenced acquire is confirmed by the lock's own
+   reply: a subclass whose ``channel_handler`` raises or never replies
+   gets ``AlreadyLocked`` from ``acquire`` on a lock built with
+   ``fencing=True``, and one that replies late waits for that reply. The
+   wait is bounded by ``unavailable_timeout``. With ``fencing=True`` on
+   a process too busy to deliver the reply in that time, a single
+   attempt such as ``acquire(timeout=0)`` raises ``AlreadyLocked`` on a
+   free channel where 4.4.2 acquired. An ``acquire`` with a timeout
+   retries, takes longer, and ends in ``AlreadyLocked`` when every
+   attempt misses the reply. The time includes opening the connection
+   the reply is read on, in every wait. The first hold on a client also
+   builds that connection object inside it, and so does a hold after the
+   client's connection arguments changed, a hold that waits next to more
+   waits than the client has seen at once, a hold after a client's
+   ``BlockingConnectionPool`` was assigned another limit, wait or queue
+   class, and every hold of a lock that builds its own connection. The
+   thread that called ``acquire`` publishes that reply, once the PUBLISH
+   of its ping has returned, through the connection the lock sends its
+   commands on: the client's, or the one the lock built. A confirm so
+   takes one connection of that pool at a time, and a
+   ``ConnectionPool`` with ``max_connections=1`` grants a fenced
+   acquire of a free channel and has its connection back when
+   ``acquire`` returns, as on 4.4.2. For that one ping
+   ``channel_handler`` runs on the thread that called ``acquire``, also
+   in a subclass that replaced it, and for every other message on the
+   lock's worker thread. It runs at most once for that ping, and not at
+   all when the attempt ended between the worker's read of the ping and
+   the call. A ping that the worker reads after its confirm has ended
+   gets the hook on the worker thread, like any other message. An
+   ``Exception`` the hook raises for that ping fails the attempt, and a
+   ``KeyboardInterrupt`` or ``SystemExit`` raised there leaves
+   ``acquire``. A subclass that replaced the private
+   ``_on_worker_exception`` gets that ``Exception`` on the thread that
+   called ``acquire``, and what its method raises leaves ``acquire``
+   too. The confirm shows that the held subscription delivered the
+   ping, not that the worker thread can publish: a lock whose worker
+   cannot is granted, as on 4.4.2, and loses the hold at the first ping
+   of another client. Both PUBLISH commands run inside the wait and
+   ``unavailable_timeout`` interrupts neither: an attempt in which one
+   of them returns after the wait fails, also when the reply was
+   delivered by then. While either is in flight, the pool of a client
+   with ``max_connections=1`` has no connection for the worker thread,
+   and a ping of another client that arrives in that moment gets the
+   pool's error instead of a reply, which fails the attempt. 4.4.2 had
+   no confirm and so no such moment. One ``RedisLock`` object in
+   several threads stays unsupported, as the ``acquire`` docstring of
+   4.4.2 says, and the confirm adds a case. When a second thread calls
+   ``release`` and then ``acquire`` on the object while the first
+   thread is inside the confirm of its fenced acquire, the attempt of
+   the first ends as abandoned and its teardown removes the
+   subscription of the second, with no ``on_lost`` and with ``lost``
+   still false, or the first returns as granted with ``fence_token``
+   ``None`` and loses the subscription to the teardown of the second.
+   An ``Exception`` that the hook raises after the second thread has
+   taken the worker thread of the attempt off the lock is logged as a
+   warning and is not taken for the loss of the new hold. One that
+   finds that worker thread still on the lock can be taken for the
+   loss of a hold of the other thread: ``on_lost`` runs, the main
+   thread is interrupted unless ``interrupt_on_lost`` is off, and the
+   teardown of the failed attempt then removes that hold and leaves
+   the object idle with ``lost`` false. Two orders end there. In one,
+   two threads raced ``acquire`` on the object and the second was
+   granted on the subscription of the first while the hook of the
+   first ran. In the other, a ``release`` and a granted ``acquire`` of
+   the second thread land between the lock's check of that worker
+   thread and its handling of the error, a gap of a few statements
+   that a replaced ``_on_worker_exception`` widens by whatever it does
+   before it calls the stock one. Use one instance per thread.
+   When an error leaves
+   ``acquire`` from inside the confirm of a fenced grant,
+   ``fence_token`` is ``None`` afterwards: the token that was drawn for
+   the grant is the token of no hold. While the confirm waits, the
+   property reads that token. A fenced grant or a self-check ignores the
+   lock's own reply when it is longer than the frame bound, like any
+   other frame. The locks on one client read their replies through one
+   extra connection pool, which stays for as long as the client's pool
+   does. For a client's ``ConnectionPool`` that pool has a limit of
+   65536 connections, whatever the client's ``max_connections`` is and
+   whatever the class gives a pool by itself: reply waits do not count
+   against the client's limit, and many of them at one moment open more
+   connections to the server than that limit allows. It keeps one
+   connection object, without a socket, for every reply wait that was
+   open at its busiest moment. A reply wait beyond the 65536 gets what
+   the pool class raises at its limit. On redis-py 8 that is
+   ``MaxConnectionsError``, which comes out of ``probe`` and out of
+   every ``acquire`` that has a reply to wait for: an exclusive one with
+   fencing, and any one of a channel that has a subscriber. On redis-py
+   5 it is a ``ConnectionError``, which ``probe`` raises and ``acquire``
+   counts as a failed attempt. A self-check that gets either reports its
+   lock lost. The reply pool is an instance of the class of the client's
+   pool, and the 65536 is assigned to its ``max_connections`` once it is
+   built. A pool class that refuses or ignores the assignment, or that
+   counts its connections by itself, keeps the limit of its class in the
+   reply pool, and beyond that limit a fenced ``acquire`` of a free
+   channel fails where 4.4.2, which had no reply to wait for there,
+   acquired. A pool class that takes the number and cannot work with it
+   fails reply waits too. One that rejects the number when a connection
+   is asked for fails every reply wait with the error it raises for
+   that. One that sized itself when it was built and reads the attribute
+   afterwards fails the reply waits at one moment beyond the size it
+   built, with whatever its code raises there. One that counts every
+   connection it ever built and hands none out twice reaches the 65536
+   after that many reply waits one after the other, and gets what a wait
+   beyond the limit gets. 4.4.2 read the replies on the client's own
+   pool, where each of these classes had the limit it was given. For a
+   client's ``BlockingConnectionPool`` it has the larger of the client's
+   ``max_connections`` and the default of the class, with the client's
+   ``timeout`` and ``queue_class`` as they were when it was built. A
+   held lock and a lock that has probed keep the pool they read on after
+   the client's pool is assigned another limit, wait or queue class, and
+   a new lock follows the assignment. With more reply waits at one
+   moment than the reply pool of a blocking pool has connections, the
+   waits beyond them wait for a connection, and one that gets none
+   within the client's ``timeout`` fails: ``probe`` raises
+   ``ConnectionError`` and ``acquire`` counts a failed attempt. A
+   self-check among them whose own time is used up while it waits
+   reports its lock lost once it gets a connection or the client's
+   ``timeout`` ends, and not before. 4.4.2 failed more probes and
+   self-checks in that situation. It had no reply to wait for in a
+   fenced ``acquire`` of a free channel, so one that fails this way
+   acquired there. A blocking pool class whose constructor takes these
+   limits under other names gets a reply pool with the limits of its
+   class. A pool class that waits at its limit without deriving from
+   ``BlockingConnectionPool`` is taken for one that raises: its reply
+   pool waits as its class does by itself, and in a forked child, where
+   redis-py resets a pool, a class that fills a queue from
+   ``max_connections`` fills 65536 slots. A ``queue_class`` that hands
+   out connections first in, first out builds new connection objects in
+   every hold until the reply pool is full. A connection argument or a
+   ``queue_class`` that refers back to the client or its pool, as a
+   streaming credential provider does on redis-py 8, keeps both pools
+   for the life of the process, where 4.4.2 let the client's pool go
+   with the client. A connection in the extra pool is open only while a
+   probe, a self-check or the confirm of a fenced grant waits for
+   replies. A lock that builds its own connection has such a pool of its
+   own, until ``release``.
+ * The autofix workflow runs on pull requests only with a pinned ruff,
+   and the master sync token is available only to jobs in the ``pypi``
+   environment.
  * Unheld bounded semaphores can again be passed to spawned worker
    processes. Pickle and copy operations recreate the local thread lock
    while preserving the shared slot configuration. Transferring an
    acquired semaphore raises ``TypeError`` instead of copying ownership
-   of its open filehandle.
+   of its open filehandle. A subclass with its own ``__setstate__``
+   gets a twin that makes its thread lock on first use. What subclasses
+   can notice: ``copy.copy`` restores the twin through attribute
+   assignment, so a ``__setattr__`` of the subclass runs on it, and one
+   that refuses the assignment makes the copy fail. A subclass with its
+   own ``__getstate__`` and no ``__setstate__`` is not covered by the
+   ``TypeError`` for an acquired semaphore: its copy shares the open
+   filehandle and can release the original's slot.
  * Private slot attributes declared by semaphore subclasses, including
    inherited private slots, survive pickle and copy operations.
+ * ``PubSubWorkerThread.stop`` accepts the ``timeout`` argument that
+   redis-py 8.2 added to the method it overrides. It returns without
+   waiting for the thread, as before, whatever the value.
 
 4.4.2:
 
