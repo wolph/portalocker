@@ -4801,14 +4801,15 @@ class RedisLock(utils.LockBase['RedisLock']):
         each see the other and resolve deterministically by holder id
         through `_confirm_probe_verdict`.
 
-        A subscriber count of one confirms without probing: ownership
-        *is* the subscription, so a rival that promoted is necessarily
-        still subscribed and counted, and being alone proves there is
-        nobody to conflict with. That single ``PUBSUB NUMSUB`` round
-        trip is the entire cost on the uncontended fast path, which is
-        why the confirm is unconditional rather than gated on a
-        count-moved heuristic: the recount is the heuristic, and unlike
-        one it is conclusive when it comes back one.
+        A subscriber count of one on the first count of a round
+        confirms without probing: ownership *is* the subscription, so a
+        rival that promoted is necessarily still subscribed and counted,
+        and while this lock's own subscription lives, the one counted is
+        this lock. That single ``PUBSUB NUMSUB`` round trip is the
+        entire cost on the uncontended fast path, which is why the
+        confirm is unconditional rather than gated on a count-moved
+        heuristic. A count of zero proves this lock's own subscription
+        is gone and never confirms.
 
         Inconclusive rounds (a churning count, a silent subscriber, an
         undecided lower-id peer) are retried within an
@@ -4829,9 +4830,17 @@ class RedisLock(utils.LockBase['RedisLock']):
         "is my promotion consistent with everybody else", the state
         handshake asks "is my own subscription still alive". The caller
         runs them in that order, so a subscription dying mid-confirm is
-        still caught before `acquire` reports success.
+        caught before `acquire` reports success once the worker has
+        read the dead socket.
 
-        Two residues stay open, and they bound what "confirmed" means.
+        Three residues stay open, and they bound what "confirmed" means.
+        A subscription the server drops after the last probe or count
+        that saw it, and before the worker reads the dead socket, is
+        granted: the count of one is then the rival alone, or the
+        confirm probe had already concluded. `LOST` follows once the
+        worker reads the socket, about a millisecond later on a reset
+        and up to the socket timeout or health check on a silent
+        partition.
         Count-preserving churn can still hide a subscribed rival from a
         single conclusive probe, this one included, but only when a
         join lands in the instant between the probe's count pre-check
