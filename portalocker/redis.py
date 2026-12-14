@@ -1597,7 +1597,7 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
-    # The four attributes below did not exist in 4.4.2. Each has a class
+    # The five attributes below did not exist in 4.4.2. Each has a class
     # level default, so an instance that never ran this constructor (a
     # subclass restoring a saved instance dictionary in `__setstate__`,
     # as it could in 4.4.2) reads the idle value instead of raising
@@ -1618,6 +1618,9 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: Whether this acquire already warned about a silent foreign
     #: subscriber. See `_warn_foreign_subscribers`.
     _foreign_subscribers_warned: bool = False
+    #: Whether the last probe ended inconclusive because the subscriber
+    #: count dropped while it ran. See `_resolve_lock_holders`.
+    _probe_saw_departure: bool = False
 
     DEFAULT_REDIS_KWARGS: typing.ClassVar[dict[str, typing.Any]] = dict(
         health_check_interval=10,
@@ -1727,6 +1730,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         self._seen_ping_nonce = None
         self._ping_handover = None
         self._foreign_subscribers_warned = False
+        self._probe_saw_departure = False
         # Guards every `mode` and `writer_elected` transition made once
         # a subscription can exist. Only the constructor runs strictly
         # before any worker thread, so only these two assignments above
@@ -4081,6 +4085,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             The holders that answered, or `None` when the probe was
             inconclusive.
         """
+        self._probe_saw_departure = False
         response_channel: str = f'{self.channel}-{uuid.uuid4().hex}'
         check_interval: float = min(self.thread_sleep_time, timeout / 10)
         pubsub: redis.client.PubSub = self._get_pubsub(
@@ -4137,10 +4142,9 @@ class RedisLock(utils.LockBase['RedisLock']):
                 # purpose: a changed count is churn, not a crashed
                 # holder, and reaping is only safe when the count held
                 # steady while a subscriber stayed silent.
-                if (
-                    self._get_subscriber_count(connection)
-                    != expected_subscribers
-                ):
+                moved_to: int = self._get_subscriber_count(connection)
+                if moved_to != expected_subscribers:
+                    self._probe_saw_departure = moved_to < expected_subscribers
                     return None
 
             return self._conclude_probe(
@@ -4186,6 +4190,9 @@ class RedisLock(utils.LockBase['RedisLock']):
             current_subscribers,
         )
         if current_subscribers != expected_subscribers:
+            self._probe_saw_departure = (
+                current_subscribers < expected_subscribers
+            )
             return None
         if len(holders) < expected_subscribers:
             if reap:
@@ -4467,6 +4474,12 @@ class RedisLock(utils.LockBase['RedisLock']):
           drop its pending record over a single noisy probe. Doing so
           would let new readers in and could forfeit an election it had
           already won, since `release` clears `writer_elected`.
+        - **Inconclusive probe because somebody left**: the subscription
+          is kept and the caller retries. The one who left is a waiter
+          backing off, whose worker answered this probe's ping and then
+          dropped its subscription inside the count bracket. Backing off
+          in turn let two waiters spoil each other's probes until both
+          timed out with the channel free.
         - **Anything else**: somebody incompatible is there, the
           election was lost or forfeited, or the probe was inconclusive
           for an unelected lock. The subscription is dropped before
@@ -4513,6 +4526,17 @@ class RedisLock(utils.LockBase['RedisLock']):
                 return resolution
 
         if holders is None and self.writer_elected:
+            return False
+
+        if holders is None and self._probe_saw_departure:
+            # Somebody left while the probe ran, which is a waiter
+            # backing off: its worker stays subscribed until its poll
+            # returns, and the ping of this probe is what wakes it, so it
+            # leaves inside the count bracket. Backing off as well would
+            # let two waiters spoil each other's probes until both time
+            # out. The count only went down, so staying subscribed
+            # inflates nothing, and the next attempt probes again.
+            self._probe_saw_departure = False
             return False
 
         with self._mode_lock:
@@ -4736,7 +4760,11 @@ class RedisLock(utils.LockBase['RedisLock']):
 
         Inconclusive rounds (a churning count, a silent subscriber, an
         undecided lower-id peer) are retried within an
-        `unavailable_timeout` budget, never concluded from. A confirm
+        `unavailable_timeout` budget, never concluded from. A round
+        spoiled by a rival that left counts again at once, and a count
+        of one then confirms as above: a rival that backs off leaves
+        inside the probe its own worker just answered, and a confirm that
+        waited a round would meet that rival's next probe instead. A confirm
         that cannot reach one clean round demotes when the budget runs
         out: giving up a promotion that could not be verified is the
         safe direction, and costs one attempt in `acquire`'s retry
@@ -4789,6 +4817,14 @@ class RedisLock(utils.LockBase['RedisLock']):
                 self.unavailable_timeout,
             )
             if holders is None:
+                if self._probe_saw_departure:
+                    # A rival that left mid-probe may have been the only
+                    # one: count again now rather than after a round, so
+                    # the next probe of a backing-off rival cannot spoil
+                    # this confirm again (see `_resolve_lock_holders`).
+                    self._probe_saw_departure = False
+                    if self._get_subscriber_count(connection) <= 1:
+                        return True
                 continue
             verdict: _ConfirmVerdict = self._confirm_probe_verdict(holders)
             logger.debug(

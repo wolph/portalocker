@@ -314,6 +314,18 @@ Unreleased:
  * ``PubSubWorkerThread.stop`` accepts the ``timeout`` argument that
    redis-py 8.2 added to the method it overrides. It returns without
    waiting for the thread, as before, whatever the value.
+ * Two exclusive ``RedisLock`` writers waiting for one channel no
+   longer spoil each other's probes until both time out. A writer that
+   backs off stays subscribed until its worker thread's poll returns,
+   and the ping of the other writer's probe wakes it, so it left inside
+   that probe and made it inconclusive. The other writer then backed off
+   as well, and so on: with a ``check_interval`` below
+   ``thread_sleep_time`` 6 to 10 of 60 runs of two writers on a free
+   channel ended with neither holding it after 10 seconds, on 4.4.2 and
+   on this release before the fix. A waiter whose probe ended short
+   because somebody left now keeps its subscription and probes again,
+   and the confirm of a promotion counts again at once after such a
+   probe. Measured the same way, 0 of 60 runs failed.
 
 4.4.2:
 
