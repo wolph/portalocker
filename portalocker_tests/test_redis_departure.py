@@ -6,24 +6,31 @@ what wakes it, so it answers and leaves inside that probe. The peer saw
 every reply and a count that dropped. When the peer reacted by backing
 off too, two writers could take turns spoiling each other's probes until
 both timed out with nobody holding the channel. A probe that ends short
-because somebody left therefore keeps the waiter subscribed, and the
-confirm of a promotion counts again at once instead of waiting a round.
+because somebody left is therefore run again at once, with the waiter
+still subscribed, a few times per attempt and only while the deadline
+allows. A waiter never sleeps on the channel unelected: when the retries
+are spent it backs off as before. The confirm of a promotion counts
+again at once instead of waiting a round.
 """
 
 from __future__ import annotations
 
+import json
 import random
+import time
 import typing
 
 import fakeredis
 import pytest
 from redis import client
 
-from portalocker import constants, redis
+from portalocker import constants, exceptions, redis
 
 
-def _subscribed_writer() -> tuple[redis.RedisLock, client.Redis]:
-    """Return an exclusive writer subscribed to a fresh channel."""
+def _subscribed_writer(
+    flags: constants.LockFlags = constants.LockFlags.EXCLUSIVE,
+) -> tuple[redis.RedisLock, client.Redis]:
+    """Return a lock subscribed to a fresh channel."""
     connection: client.Redis = fakeredis.FakeStrictRedis(
         server=fakeredis.FakeServer(),
         decode_responses=True,
@@ -31,21 +38,49 @@ def _subscribed_writer() -> tuple[redis.RedisLock, client.Redis]:
     lock: redis.RedisLock = redis.RedisLock(
         str(random.random()),
         connection=connection,
-        flags=constants.LockFlags.EXCLUSIVE,
+        flags=flags,
     )
     command: client.Redis = lock.get_connection()
     assert lock._try_subscribe(command)
     return lock, command
 
 
-def test_waiter_keeps_its_subscription_after_a_departure() -> None:
-    """An unelected writer whose probe saw somebody leave stays put."""
-    lock, _command = _subscribed_writer()
+_FLAGS: list[constants.LockFlags] = [
+    constants.LockFlags.EXCLUSIVE,
+    constants.LockFlags.SHARED,
+]
+
+
+@pytest.mark.parametrize('flags', _FLAGS, ids=['writer', 'reader'])
+def test_departure_asks_for_a_probe_at_once(
+    flags: constants.LockFlags,
+) -> None:
+    """A probe spoiled by a departure keeps the lock for a retry at once."""
+    lock, _command = _subscribed_writer(flags)
     try:
         lock._probe_saw_departure = True
+        lock._departure_retries = 1
         assert not lock._resolve_lock_holders(None, fail_when_locked=False)
         assert lock.pubsub is not None
+        assert lock._retry_at_once is True
+        assert lock._departure_retries == 0
         assert lock._probe_saw_departure is False
+    finally:
+        lock.release()
+
+
+@pytest.mark.parametrize('flags', _FLAGS, ids=['writer', 'reader'])
+def test_departure_with_no_retries_left_backs_off(
+    flags: constants.LockFlags,
+) -> None:
+    """With the retries spent a departure ends in the old back-off."""
+    lock, _command = _subscribed_writer(flags)
+    try:
+        lock._probe_saw_departure = True
+        lock._departure_retries = 0
+        assert not lock._resolve_lock_holders(None, fail_when_locked=False)
+        assert lock.pubsub is None
+        assert lock._retry_at_once is False
     finally:
         lock.release()
 
@@ -55,9 +90,130 @@ def test_waiter_still_backs_off_after_an_arrival() -> None:
     lock, _command = _subscribed_writer()
     try:
         lock._probe_saw_departure = False
+        lock._departure_retries = 1
         assert not lock._resolve_lock_holders(None, fail_when_locked=False)
         assert lock.pubsub is None
+        assert lock._retry_at_once is False
     finally:
+        lock.release()
+
+
+def _departing_probes(
+    lock: redis.RedisLock,
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: list[bool],
+) -> list[int]:
+    """Replace the probe with one that reports a departure until it wins.
+
+    Each call pops the next outcome. A False outcome goes through the
+    real decision with a probe spoiled by a departure, so the retry
+    bookkeeping is the library's own. Returns the list of calls made.
+    """
+    calls: list[int] = []
+
+    def probe_and_decide(_connection: typing.Any, fail: bool) -> bool:
+        calls.append(len(calls))
+        if outcomes.pop(0):
+            return True
+        lock._probe_saw_departure = True
+        return lock._resolve_lock_holders(None, fail)
+
+    monkeypatch.setattr(lock, '_probe_and_decide', probe_and_decide)
+    return calls
+
+
+def test_attempt_probes_again_at_once_after_a_departure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The retry runs inside one attempt.
+
+    `acquire` sleeps only between attempts, so three probes inside one
+    `_acquire_attempt` call are three probes without a sleep.
+    """
+    lock, command = _subscribed_writer()
+    try:
+        calls: list[int] = _departing_probes(
+            lock, monkeypatch, [False, False, True]
+        )
+        deadline: float = time.monotonic() + 60
+        assert lock._acquire_attempt(command, False, deadline)
+        assert calls == [0, 1, 2]
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_attempt_backs_off_when_the_retries_are_spent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A lock that never gets a clean probe does not stay subscribed."""
+    lock, command = _subscribed_writer()
+    try:
+        calls: list[int] = _departing_probes(
+            lock, monkeypatch, [False] * (redis._DEPARTURE_RETRIES + 1)
+        )
+        deadline: float = time.monotonic() + 60
+        assert not lock._acquire_attempt(command, False, deadline)
+        assert len(calls) == redis._DEPARTURE_RETRIES + 1
+        assert lock.pubsub is None
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+@pytest.mark.parametrize('deadline', [None, -1.0], ids=['none', 'passed'])
+def test_attempt_without_time_left_backs_off_after_one_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    deadline: float | None,
+) -> None:
+    """``acquire(timeout=0)`` stays one probe, as on 4.4.2."""
+    lock, command = _subscribed_writer()
+    try:
+        calls: list[int] = _departing_probes(lock, monkeypatch, [False, True])
+        assert not lock._acquire_attempt(command, False, deadline)
+        assert calls == [0]
+        assert lock.pubsub is None
+        assert lock._retry_at_once is False
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_acquire_with_timeout_zero_makes_one_probe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A non-blocking acquire spoiled by a departure is not retried."""
+    lock, _command = _subscribed_writer()
+    lock.release()
+    calls: list[int] = _departing_probes(lock, monkeypatch, [False, True])
+    with pytest.raises(exceptions.AlreadyLocked):
+        lock.acquire(timeout=0)
+    assert calls == [0]
+    assert lock.pubsub is None
+
+
+def test_acquire_with_time_left_probes_again_inside_one_attempt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`acquire` hands its deadline to the attempt, which retries at once."""
+    lock, _command = _subscribed_writer()
+    lock.release()
+    calls: list[int] = _departing_probes(lock, monkeypatch, [False, True])
+    attempts: list[int] = []
+    attempt = lock._acquire_attempt
+
+    def counted_attempt(connection: typing.Any, fail: bool) -> bool:
+        attempts.append(len(attempts))
+        return attempt(connection, fail)
+
+    monkeypatch.setattr(lock, '_acquire_attempt', counted_attempt)
+    try:
+        assert lock.acquire(timeout=5) is lock
+        assert calls == [0, 1]
+        assert attempts == [0]
+        assert lock._attempt_deadline is None
+    finally:
+        monkeypatch.undo()
         lock.release()
 
 
@@ -77,6 +233,73 @@ def test_probe_records_a_departure_and_not_an_arrival(
         assert lock._conclude_probe(command, holders, 2, reap=False) is None
         assert lock._probe_saw_departure is False
     finally:
+        lock.release()
+
+
+class _ScriptedPubSub:
+    """A response subscription that plays back a fixed list of frames."""
+
+    def __init__(self, frames: list[dict[str, typing.Any]]) -> None:
+        self.frames: list[dict[str, typing.Any]] = list(frames)
+
+    def subscribe(self, *_channels: str) -> None:
+        pass
+
+    def get_message(
+        self, timeout: float = 0.0
+    ) -> dict[str, typing.Any] | None:
+        return self.frames.pop(0) if self.frames else None
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize(
+    ('recount', 'departure'),
+    [(1, True), (3, False)],
+    ids=['left', 'joined'],
+)
+def test_probe_records_a_departure_while_replies_come_in(
+    monkeypatch: pytest.MonkeyPatch,
+    recount: int,
+    departure: bool,
+) -> None:
+    """A count that moves while replies are missing is recorded by sign.
+
+    The reply loop gives up as soon as the count moves, before the probe
+    concludes, so it records the direction itself.
+    """
+    lock, command = _subscribed_writer()
+    try:
+        reply: dict[str, typing.Any] = {
+            'type': 'message',
+            'data': json.dumps(
+                {
+                    'holder_id': 'h-b',
+                    'mode': 'shared',
+                    'protocol': redis.REDIS_LOCK_PROTOCOL_VERSION,
+                    'elected': False,
+                }
+            ),
+        }
+        frames: list[dict[str, typing.Any]] = [
+            {'type': 'subscribe', 'data': 1},
+            reply,
+        ]
+        monkeypatch.setattr(
+            lock, '_get_pubsub', lambda _c: _ScriptedPubSub(frames)
+        )
+        counts: list[int] = [2]
+        monkeypatch.setattr(
+            lock,
+            '_get_subscriber_count',
+            lambda _c: counts.pop(0) if counts else recount,
+        )
+        monkeypatch.setattr(command, 'publish', lambda *_a, **_k: 0)
+        assert lock._collect_lock_holders(command, 2, 0.05, reap=False) is None
+        assert lock._probe_saw_departure is departure
+    finally:
+        monkeypatch.undo()
         lock.release()
 
 

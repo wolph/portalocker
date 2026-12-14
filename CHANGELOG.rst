@@ -322,9 +322,13 @@ Unreleased:
    as well, and so on: with a ``check_interval`` below
    ``thread_sleep_time`` 6 to 10 of 60 runs of two writers on a free
    channel ended with neither holding it after 10 seconds, on 4.4.2 and
-   on this release before the fix. A waiter whose probe ended short
-   because somebody left now keeps its subscription and probes again,
-   and the confirm of a promotion counts again at once after such a
+   on this release before the fix. A lock whose probe ended short
+   because somebody left now probes again at once, still subscribed, up
+   to three times per attempt and only while its timeout allows, and
+   backs off as before when that does not settle it. It never waits out
+   a ``check_interval`` on the channel unelected, so its pending record
+   does not keep newcomers out. ``acquire(timeout=0)`` still makes one
+   probe. The confirm of a promotion counts again at once after such a
    probe. Measured the same way, 0 of 60 runs failed.
 
 4.4.2:
