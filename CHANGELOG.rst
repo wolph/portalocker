@@ -333,7 +333,9 @@ Unreleased:
    one, and counts only when the lock's own reply is among the answers:
    the one that left can be the lock's own subscription, dropped by the
    server while ``acquire`` ran, and a count of one is then the rival.
-   Measured the same way, 0 of 60 runs failed.
+   A count of zero in the confirm no longer confirms at all, since the
+   lock is subscribed while it confirms and zero proves its own
+   subscription is gone. Measured the same way, 0 of 60 runs failed.
 
 4.4.2:
 

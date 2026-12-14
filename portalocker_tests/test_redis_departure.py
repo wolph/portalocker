@@ -432,6 +432,24 @@ def test_confirm_after_a_departure_with_nobody_left_demotes(
         lock.release()
 
 
+def test_confirm_with_nobody_counted_demotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A first count of zero is no proof of being alone.
+
+    This lock is subscribed while it confirms, so a count of zero means
+    its own subscription is gone. On 4.4.2 the round confirmed.
+    """
+    lock, command, probed = _confirm_setup(monkeypatch, [0], [])
+    try:
+        assert not lock._confirm_exclusive_promotion(command, False)
+        assert probed == []
+        assert lock.mode is redis.RedisLockMode.PENDING
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
 def test_confirm_probes_again_at_most_the_retry_count(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -4886,7 +4886,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         one or less and counts only with this lock's own reply among the
         answers. Without that reply the round is inconclusive, and the
         wait for the next round gives the worker time to notice a dead
-        subscription, which `_confirm_held` then refuses.
+        subscription, which `_confirm_held` then refuses. A count of zero
+        is inconclusive in every round, since it proves this lock's own
+        subscription is gone.
 
         Args:
             connection: The command connection to count and probe on.
@@ -4899,11 +4901,12 @@ class RedisLock(utils.LockBase['RedisLock']):
         after_departure: bool = False
         while True:
             subscribers: int = self._get_subscriber_count(connection)
-            if subscribers <= 1:
-                if not after_departure:
-                    return _ConfirmVerdict.CONFIRMED, retries
-                if subscribers < 1:
-                    return _ConfirmVerdict.RETRY, retries
+            if subscribers < 1:
+                # This lock is subscribed, so a count of zero proves its
+                # own subscription is gone, whatever came before it.
+                return _ConfirmVerdict.RETRY, retries
+            if subscribers == 1 and not after_departure:
+                return _ConfirmVerdict.CONFIRMED, retries
             holders: list[RedisLockHolder] | None = self._collect_lock_holders(
                 connection,
                 subscribers,
