@@ -576,6 +576,31 @@ def test_silent_foreign_subscriber_is_reported_once_per_acquire(
     assert channel in warnings_[0].getMessage()
 
 
+def test_foreign_subscriber_warning_is_not_repeated_within_an_acquire(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A second short probe in the same acquire logs nothing more.
+
+    The test above needs two probes inside its timeout to reach the
+    second call, which a slow runner does not always manage. This one
+    makes both calls itself.
+    """
+    lock: redis.RedisLock = redis.RedisLock(
+        str(random.random()),
+        connection=fakeredis.FakeRedis(),
+    )
+    with caplog.at_level(logging.WARNING, logger='portalocker.redis'):
+        lock._warn_foreign_subscribers(1)
+        lock._warn_foreign_subscribers(2)
+    warnings_: list[logging.LogRecord] = [
+        record
+        for record in caplog.records
+        if 'unidentified subscriber' in record.getMessage()
+    ]
+    assert len(warnings_) == 1
+    assert ' 1 unidentified' in warnings_[0].getMessage()
+
+
 # --- self-checks a test expects to pass -------------------------------------
 
 #: Seconds a self-check that a test expects to pass may take. A check
