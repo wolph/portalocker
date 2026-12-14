@@ -162,7 +162,8 @@ REDIS_LOCK_PROTOCOL_VERSION = 1
 #: `RedisLock._drain_probe_replies` polls once with this timeout before
 #: giving the pass up, so a reply a few milliseconds behind its
 #: predecessor is collected in the same pass instead of after a full
-#: jittered drain interval (#145).
+#: jittered drain interval (#145). Only while replies are still
+#: missing: once the expected count is in, the pass waits no more.
 _PROBE_REPLY_GRACE = 0.005
 #: Fixed part of the largest frame, in characters, the ping handler and
 #: the reply parser will try to decode. A protocol record is a few
@@ -174,9 +175,9 @@ _PROBE_REPLY_GRACE = 0.005
 _MAX_FRAME_CHARS = 4096
 #: Frames one drain pass of `RedisLock._drain_probe_replies` reads past
 #: the expected subscriber count before giving the pass up. The pass
-#: keeps reading once the count is reached so a surplus reply already in
-#: flight is seen, but a flood of frames on the response channel must
-#: not keep it reading forever.
+#: keeps reading the buffer once the count is reached so a surplus reply
+#: that has already arrived is seen, but a flood of frames on the
+#: response channel must not keep it reading forever.
 _SURPLUS_DRAIN_FRAMES = 16
 #: Frames `RedisLock._await_self_check_frame` services from the held
 #: subscription per polling interval. One read per interval let a
@@ -3866,8 +3867,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         the ``timeout=0`` read missed it almost every time and the probe
         slept a full jittered drain interval per reply, which is what
         stretched every reply-staleness window in this protocol to
-        around a hundred milliseconds (#145). Draining stops early once
-        `expected_subscribers` distinct holders have replied.
+        around a hundred milliseconds (#145). Once `expected_subscribers`
+        holders have replied, the drain only empties the buffer and
+        waits no more.
 
         Args:
             pubsub: The probe's own subscription to read replies from.
@@ -3875,7 +3877,8 @@ class RedisLock(utils.LockBase['RedisLock']):
                 and extended in place. The number of legacy entries in
                 it doubles as the index for the next synthetic
                 ``legacy-<n>`` id.
-            expected_subscribers: Reply count at which draining stops.
+            expected_subscribers: Reply count after which the drain
+                only empties the buffer and waits no more.
             check_interval: Seconds the first read may wait for a reply.
                 Also caps the grace poll, so a zero interval keeps the
                 drain strictly non-blocking after the first read.
@@ -3890,9 +3893,10 @@ class RedisLock(utils.LockBase['RedisLock']):
             claiming this lock's own id that does not match its own
             state), and more distinct protocol ids than ``PUBSUB
             NUMSUB`` counted. Because of the latter, draining does not
-            stop the moment the count is reached: the buffer is emptied
-            and one grace poll is spent so a surplus reply already in
-            flight is seen rather than left unread.
+            stop the moment the count is reached: the buffer is emptied,
+            so a surplus reply that has already arrived is seen. No
+            grace poll is spent after the count, so a surplus reply that
+            is still in flight is not waited for, as on 4.4.2.
         """
         grace: float = min(_PROBE_REPLY_GRACE, check_interval)
         trusted: bool = True
@@ -3926,10 +3930,16 @@ class RedisLock(utils.LockBase['RedisLock']):
                 if distinct > expected_subscribers:
                     trusted = False
             message = _read_frame(pubsub, 0)
-            if message is None and grace > 0:
+            if (
+                message is None
+                and grace > 0
+                and len(holders) < expected_subscribers
+            ):
                 # The buffer is empty but the next reply may be in
                 # flight, and one short real wait collects it in this
-                # pass.
+                # pass. Once every expected reply is in, nothing is
+                # waited for: a longer probe is a wider window for a
+                # waiter that backs off to make it inconclusive.
                 message = _read_frame(pubsub, grace)
         return trusted
 
