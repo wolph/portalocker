@@ -328,8 +328,12 @@ Unreleased:
    backs off as before when that does not settle it. It never waits out
    a ``check_interval`` on the channel unelected, so its pending record
    does not keep newcomers out. ``acquire(timeout=0)`` still makes one
-   probe. The confirm of a promotion counts again at once after such a
-   probe. Measured the same way, 0 of 60 runs failed.
+   probe. The confirm of a promotion probes again at once after such a
+   probe as well. A probe run again always pings, even on a count of
+   one, and counts only when the lock's own reply is among the answers:
+   the one that left can be the lock's own subscription, dropped by the
+   server while ``acquire`` ran, and a count of one is then the rival.
+   Measured the same way, 0 of 60 runs failed.
 
 4.4.2:
 

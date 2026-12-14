@@ -317,74 +317,236 @@ def test_each_probe_starts_without_a_departure(
         lock.release()
 
 
-def test_confirm_counts_again_at_once_after_a_departure(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rival that left during the confirm probe confirms the promotion.
+def _record(
+    holder_id: str, mode: redis.RedisLockMode
+) -> redis.RedisLockHolder:
+    return redis.RedisLockHolder(
+        holder_id=holder_id,
+        mode=mode,
+        legacy=False,
+        elected=False,
+    )
 
-    The budget here is a single round, so a confirm that waited a round
-    before counting again would demote.
+
+def _confirm_setup(
+    monkeypatch: pytest.MonkeyPatch,
+    counts: list[int],
+    replies: list[list[tuple[str, redis.RedisLockMode]] | None],
+) -> tuple[redis.RedisLock, typing.Any, list[int]]:
+    """A promoted writer whose confirm sees scripted counts and probes.
+
+    Each reply lists (holder id, mode) pairs, with ``'own'`` for this
+    lock's own id. A `None` reply spoils the probe with a departure. The
+    confirm gets a budget of one round, so a round that ends
+    inconclusive demotes.
     """
     lock, command = _subscribed_writer()
-    try:
-        counts: list[int] = [2, 1]
-        monkeypatch.setattr(
-            lock,
-            '_get_subscriber_count',
-            lambda _c: counts.pop(0) if counts else 1,
-        )
+    probed: list[int] = []
+    monkeypatch.setattr(
+        lock,
+        '_get_subscriber_count',
+        lambda _c: counts.pop(0) if counts else 1,
+    )
 
-        def spoiled_probe(*_args: typing.Any, **_kwargs: typing.Any) -> None:
+    def probe(
+        _c: typing.Any, expected: int, *_a: typing.Any, **_k: typing.Any
+    ) -> list[redis.RedisLockHolder] | None:
+        probed.append(expected)
+        reply = replies.pop(0)
+        if reply is None:
             lock._probe_saw_departure = True
+            return None
+        return [
+            _record(lock.holder_id if name == 'own' else name, mode)
+            for name, mode in reply
+        ]
 
-        monkeypatch.setattr(lock, '_collect_lock_holders', spoiled_probe)
+    monkeypatch.setattr(lock, '_collect_lock_holders', probe)
 
-        def one_round(
-            _timeout: float | None,
-            _check_interval: float | None,
-        ) -> typing.Iterator[int]:
-            yield 0
+    def one_round(
+        _timeout: float | None,
+        _check_interval: float | None,
+    ) -> typing.Iterator[int]:
+        yield 0
 
-        monkeypatch.setattr(lock, '_timeout_generator', one_round)
-        lock.mode = redis.RedisLockMode.EXCLUSIVE
+    monkeypatch.setattr(lock, '_timeout_generator', one_round)
+    lock.mode = redis.RedisLockMode.EXCLUSIVE
+    return lock, command, probed
 
+
+def test_confirm_probes_again_at_once_after_a_departure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A departure seen by the confirm probe is probed again in the round.
+
+    The count after the departure is one, which the confirm does not
+    take on trust: the second probe hears this lock's own reply, and
+    that confirms.
+    """
+    lock, command, probed = _confirm_setup(
+        monkeypatch,
+        [2, 1],
+        [None, [('own', redis.RedisLockMode.EXCLUSIVE)]],
+    )
+    try:
         assert lock._confirm_exclusive_promotion(command, False)
-        assert lock.mode is redis.RedisLockMode.EXCLUSIVE
-        assert lock.pubsub is not None
+        assert probed == [2, 1]
     finally:
+        monkeypatch.undo()
         lock.release()
 
 
-def test_confirm_recount_that_finds_a_rival_does_not_confirm(
+def test_confirm_after_a_departure_without_its_own_reply_demotes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A departure with a rival still counted leaves the round undecided.
+    """A probe run again without this lock's own reply confirms nothing.
 
-    Somebody left, but the recount still sees two subscribers, so the
-    promotion is not confirmed by it and a budget of one round demotes.
+    The departure was this lock's own subscription, so only the rival
+    answers the second probe.
     """
+    lock, command, probed = _confirm_setup(
+        monkeypatch,
+        [2, 1],
+        [None, [('z' * 32, redis.RedisLockMode.PENDING)]],
+    )
+    try:
+        assert not lock._confirm_exclusive_promotion(command, False)
+        assert probed == [2, 1]
+        assert lock.mode is redis.RedisLockMode.PENDING
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_confirm_after_a_departure_with_nobody_left_demotes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A count of zero proves this lock's own subscription is gone."""
+    lock, command, probed = _confirm_setup(monkeypatch, [2, 0], [None])
+    try:
+        assert not lock._confirm_exclusive_promotion(command, False)
+        assert probed == [2]
+        assert lock.mode is redis.RedisLockMode.PENDING
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_confirm_probes_again_at_most_the_retry_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Departures in every probe stop after `_DEPARTURE_RETRIES` probes."""
+    spoiled: int = redis._DEPARTURE_RETRIES + 1
+    lock, command, probed = _confirm_setup(
+        monkeypatch, [2] * spoiled, [None] * spoiled
+    )
+    try:
+        assert not lock._confirm_exclusive_promotion(command, False)
+        assert len(probed) == spoiled
+    finally:
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_retry_after_a_departure_skips_the_fast_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A count of one during a retry is probed, never taken on trust."""
     lock, command = _subscribed_writer()
     try:
-        monkeypatch.setattr(lock, '_get_subscriber_count', lambda _c: 2)
+        monkeypatch.setattr(lock, '_get_subscriber_count', lambda _c: 1)
+        probed: list[int] = []
 
-        def spoiled_probe(*_args: typing.Any, **_kwargs: typing.Any) -> None:
-            lock._probe_saw_departure = True
+        def probe(
+            _c: typing.Any, expected: int, *_a: typing.Any, **_k: typing.Any
+        ) -> list[redis.RedisLockHolder]:
+            probed.append(expected)
+            return [_record('rival', redis.RedisLockMode.EXCLUSIVE)]
 
-        monkeypatch.setattr(lock, '_collect_lock_holders', spoiled_probe)
-
-        def one_round(
-            _timeout: float | None,
-            _check_interval: float | None,
-        ) -> typing.Iterator[int]:
-            yield 0
-
-        monkeypatch.setattr(lock, '_timeout_generator', one_round)
-        lock.mode = redis.RedisLockMode.EXCLUSIVE
-
-        assert not lock._confirm_exclusive_promotion(command, False)
+        monkeypatch.setattr(lock, '_collect_lock_holders', probe)
+        lock._departure_retry_running = True
+        assert not lock._probe_and_decide(command, False)
+        assert probed == [1]
         assert lock.mode is redis.RedisLockMode.PENDING
-        assert lock._probe_saw_departure is False
+        assert lock.pubsub is None
     finally:
+        lock._departure_retry_running = False
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_retry_without_its_own_reply_backs_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retried probe that lacks this lock's reply decides nothing.
+
+    The departure was this lock's own subscription: the only subscriber
+    left is another reader, which this reader would otherwise take for
+    compatible company and hold the lock without a live subscription.
+    """
+    lock, command = _subscribed_writer(constants.LockFlags.SHARED)
+    try:
+        monkeypatch.setattr(lock, '_get_subscriber_count', lambda _c: 1)
+        monkeypatch.setattr(
+            lock,
+            '_collect_lock_holders',
+            lambda *_a, **_k: [_record('reader', redis.RedisLockMode.SHARED)],
+        )
+        lock._departure_retry_running = True
+        assert not lock._probe_and_decide(command, False)
+        assert lock.pubsub is None
+    finally:
+        lock._departure_retry_running = False
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_retry_with_its_own_reply_takes_the_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A retried probe that hears this lock alone grants as usual."""
+    lock, command = _subscribed_writer(constants.LockFlags.SHARED)
+    try:
+        monkeypatch.setattr(lock, '_get_subscriber_count', lambda _c: 1)
+        monkeypatch.setattr(
+            lock,
+            '_collect_lock_holders',
+            lambda *_a, **_k: [
+                _record(lock.holder_id, redis.RedisLockMode.SHARED)
+            ],
+        )
+        lock._departure_retry_running = True
+        assert lock._probe_and_decide(command, False)
+        assert lock.pubsub is not None
+    finally:
+        lock._departure_retry_running = False
+        monkeypatch.undo()
+        lock.release()
+
+
+def test_attempt_marks_only_the_retries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first probe of an attempt may take the fast path, a retry not."""
+    lock, command = _subscribed_writer()
+    try:
+        seen: list[bool] = []
+        outcomes: list[bool] = [False, True]
+
+        def probe_and_decide(_connection: typing.Any, fail: bool) -> bool:
+            seen.append(lock._departure_retry_running)
+            if outcomes.pop(0):
+                return True
+            lock._probe_saw_departure = True
+            return lock._resolve_lock_holders(None, fail)
+
+        monkeypatch.setattr(lock, '_probe_and_decide', probe_and_decide)
+        deadline: float = time.monotonic() + 60
+        assert lock._acquire_attempt(command, False, deadline)
+        assert seen == [False, True]
+        assert lock._departure_retry_running is False
+    finally:
+        monkeypatch.undo()
         lock.release()
 
 
