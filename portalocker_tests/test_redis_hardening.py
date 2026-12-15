@@ -4738,6 +4738,10 @@ class _ReplyWaits:
         reply_pool: typing.Any,
     ) -> None:
         self.parked: list[threading.Thread] = []
+        #: The threads whose park ran out before they were let go. A
+        #: park that runs out frees its reply connection on its own, so
+        #: a test that counts parked threads must also see none here.
+        self.expired: list[threading.Thread] = []
         #: The threads that were let go, and `None` once all of them are.
         self._let_go: set[threading.Thread | None] = set()
         self._changed: threading.Condition = threading.Condition()
@@ -4778,10 +4782,11 @@ class _ReplyWaits:
         """Hold ``thread`` until it, or every thread, is let go."""
         with self._changed:
             self.parked.append(thread)
-            self._changed.wait_for(
+            if not self._changed.wait_for(
                 lambda: not self._let_go.isdisjoint((thread, None)),
                 _PARK_TIMEOUT,
-            )
+            ):
+                self.expired.append(thread)
 
     def let_go(self, thread: threading.Thread | None = None) -> None:
         """Let ``thread`` go for good, or every thread when none is named."""
@@ -4927,6 +4932,7 @@ def test_reply_waits_open_at_one_moment_are_all_served(
             lock.release()
         holder.release()
 
+    assert waits.expired == []
     if operation == 'probe':
         assert [
             [
@@ -4988,6 +4994,7 @@ def test_self_checks_open_at_one_moment_lose_no_lock(
             # go.
             waits.let_go(lock.thread)
             lock.release()
+    assert waits.expired == []
 
 
 @pytest.mark.parametrize(
