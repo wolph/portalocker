@@ -35,9 +35,10 @@ posix_inode_only = pytest.mark.skipif(
 
 
 # Dropping a held lock is the subject of this test, so its file is closed
-# by the garbage collector on purpose, and the warning about that is
-# expected here.
-@pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')
+# by the garbage collector on purpose, and the ResourceWarning about that
+# is expected here. Any other exception raised while collecting still
+# fails the test.
+@pytest.mark.filterwarnings('ignore::ResourceWarning')
 def test_temporary_file_lock(tmpfile):
     """The lock file must be deleted on context exit, and GC of a held
     lock wrapper must leave the lock file alone.
