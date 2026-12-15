@@ -4928,9 +4928,7 @@ class RedisLock(utils.LockBase['RedisLock']):
                 retries -= 1
                 after_departure = True
                 continue
-            if after_departure and all(
-                holder.holder_id != self.holder_id for holder in holders
-            ):
+            if after_departure and self._lacks_own_reply(holders):
                 logger.debug(
                     'Redis lock %s confirm probe lacks its own reply',
                     self.holder_id,
@@ -5322,67 +5320,140 @@ class RedisLock(utils.LockBase['RedisLock']):
             self.mode.value,
             subscribers,
         )
+        if not self._take_or_resolve(
+            connection,
+            subscribers,
+            fail_when_locked,
+        ):
+            return False
+        if self.flags == constants.LockFlags.EXCLUSIVE and not (
+            self._grant_exclusive(connection, fail_when_locked)
+        ):
+            return False
+        return self._confirm_or_abandon()
+
+    def _take_or_resolve(
+        self,
+        connection: redis.client.Redis,
+        subscribers: int,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Take the uncontended fast path, or probe and resolve.
+
+        A count of one outside a retry after a departure is this lock
+        alone: an exclusive lock promotes itself and a shared one joins
+        without probing. Any other count is probed and handed to
+        `_resolve_lock_holders`. A retry after a departure always probes,
+        and its probe decides nothing without this lock's own reply (see
+        `_probe_with_departure_retries`).
+
+        Args:
+            connection: The command connection of this acquisition.
+            subscribers: The subscriber count `_probe_and_decide` took.
+            fail_when_locked: Forwarded to `_resolve_lock_holders`.
+
+        Returns:
+            True when the attempt may go on to its confirms, False when
+            it failed.
+
+        Raises:
+            AlreadyLocked: Propagated from `_resolve_lock_holders`.
+        """
         if subscribers == 1 and not self._departure_retry_running:
             if self.flags == constants.LockFlags.EXCLUSIVE:
                 with self._mode_lock:
                     self.mode = RedisLockMode.EXCLUSIVE
-        else:
-            holders: list[RedisLockHolder] | None = self._collect_lock_holders(
-                connection,
-                subscribers,
-                self.unavailable_timeout,
-            )
+            return True
+        holders: list[RedisLockHolder] | None = self._collect_lock_holders(
+            connection,
+            subscribers,
+            self.unavailable_timeout,
+        )
+        logger.debug(
+            'Redis lock %s observed holders=%r',
+            self.holder_id,
+            holders,
+        )
+        if self._departure_retry_running and self._lacks_own_reply(holders):
+            # The departure that led to this retry can have been this
+            # lock's own subscription, and then the count is the
+            # rival's alone. A probe without this lock's own reply
+            # decides nothing for it, so it backs off.
             logger.debug(
-                'Redis lock %s observed holders=%r',
+                'Redis lock %s retried probe lacks its own reply',
                 self.holder_id,
-                holders,
             )
-            if (
-                self._departure_retry_running
-                and holders is not None
-                and all(
-                    holder.holder_id != self.holder_id for holder in holders
-                )
-            ):
-                # The departure that led to this retry can have been this
-                # lock's own subscription, and then the count is the
-                # rival's alone. A probe without this lock's own reply
-                # decides nothing for it, so it backs off.
-                logger.debug(
-                    'Redis lock %s retried probe lacks its own reply',
-                    self.holder_id,
-                )
-                holders = None
-            if not self._resolve_lock_holders(holders, fail_when_locked):
-                return False
-        if self.flags == constants.LockFlags.EXCLUSIVE:
-            if not self._confirm_exclusive_promotion(
-                connection,
-                fail_when_locked,
-            ):
-                return False
-            self._draw_fence_token(connection)
-            try:
-                confirmed: bool = self._confirm_fenced_grant(connection)
-            except BaseException:
-                # The confirm waits for a reply, and an error out of
-                # that wait would leave `acquire` with the token of a
-                # grant that did not happen. A confirm that is refused
-                # gives the token up through `_abandon_failed_attempt`
-                # below, and one that raises gives it up here, before
-                # the error reaches a rollback. The clear is around the
-                # confirm and no wider: the rollback is a `release`,
-                # which keeps the token of a hold that was granted, and
-                # an error from anywhere else between the draw and the
-                # grant leaves the token as it did before the confirm
-                # existed.
-                with self._state_lock:
-                    self._fence_token = None
-                raise
-            if not confirmed:
-                self._abandon_failed_attempt()
-                return False
-        return self._confirm_or_abandon()
+            holders = None
+        return self._resolve_lock_holders(holders, fail_when_locked)
+
+    def _lacks_own_reply(
+        self,
+        holders: list[RedisLockHolder] | None,
+    ) -> bool:
+        """Whether a concluded probe has no reply from this lock.
+
+        Args:
+            holders: The holders of a probe, or `None` when the probe
+                was inconclusive.
+
+        Returns:
+            True when the probe concluded and none of its holders is
+            this lock. An inconclusive probe lacks nothing here.
+        """
+        return holders is not None and all(
+            holder.holder_id != self.holder_id for holder in holders
+        )
+
+    def _grant_exclusive(
+        self,
+        connection: redis.client.Redis,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Confirm an exclusive promotion and draw its fencing token.
+
+        Runs `_confirm_exclusive_promotion`, then `_draw_fence_token` and
+        `_confirm_fenced_grant`. A refused fenced confirm abandons the
+        attempt through `_abandon_failed_attempt`.
+
+        Args:
+            connection: The command connection of this acquisition.
+            fail_when_locked: Forwarded to the confirm probe's demotion.
+
+        Returns:
+            True when the promotion stands, False when the attempt
+            failed.
+
+        Raises:
+            AlreadyLocked: Propagated from a `fail_when_locked` confirm
+                demotion.
+        """
+        if not self._confirm_exclusive_promotion(
+            connection,
+            fail_when_locked,
+        ):
+            return False
+        self._draw_fence_token(connection)
+        try:
+            confirmed: bool = self._confirm_fenced_grant(connection)
+        except BaseException:
+            # The confirm waits for a reply, and an error out of
+            # that wait would leave `acquire` with the token of a
+            # grant that did not happen. A confirm that is refused
+            # gives the token up through `_abandon_failed_attempt`
+            # below, and one that raises gives it up here, before
+            # the error reaches a rollback. The clear is around the
+            # confirm and no wider: the rollback is a `release`,
+            # which keeps the token of a hold that was granted, and
+            # an error from anywhere else between the draw and the
+            # grant leaves the token as it did before the confirm
+            # existed.
+            with self._state_lock:
+                self._fence_token = None
+            raise
+        if not confirmed:
+            self._abandon_failed_attempt()
+            return False
+        return True
 
     def _confirm_fenced_grant(self, connection: redis.client.Redis) -> bool:
         """Prove the subscription outlived the token draw, or give up.
