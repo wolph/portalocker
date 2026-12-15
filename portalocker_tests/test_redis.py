@@ -7101,7 +7101,9 @@ def test_live_redis_self_check_detects_half_open_link(
         assert len(_clients_named(admin, lock.client_name)) == 1
 
         assert _wait_for(lambda: lock.lost, timeout=10)
-        assert lost_calls == [lock]
+        # `lost` turns True before the worker runs the callback, on
+        # 4.4.2 as well, so the callback gets its own wait.
+        assert _wait_for(lambda: lost_calls == [lock], timeout=10)
         error: pytest.ExceptionInfo[portalocker.LockLostError]
         with pytest.raises(portalocker.LockLostError) as error:
             lock.ensure_held()

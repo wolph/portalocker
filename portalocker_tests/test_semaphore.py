@@ -32,14 +32,21 @@ def test_bounded_semaphore(timeout, check_interval, monkeypatch):
 
     semaphore_a.acquire(timeout=timeout)
     semaphore_b.acquire()
-    with pytest.raises(portalocker.AlreadyLocked):
-        semaphore_c.acquire(check_interval=check_interval, timeout=timeout)
+    try:
+        with pytest.raises(portalocker.AlreadyLocked):
+            semaphore_c.acquire(check_interval=check_interval, timeout=timeout)
 
-    semaphore_c.acquire(
-        check_interval=check_interval,
-        timeout=timeout,
-        fail_when_locked=False,
-    )
+        semaphore_c.acquire(
+            check_interval=check_interval,
+            timeout=timeout,
+            fail_when_locked=False,
+        )
+    finally:
+        # Released here and not by the garbage collector: on PyPy a slot
+        # file left open is closed during some later test, and its
+        # ResourceWarning fails that test as an unraisable exception.
+        semaphore_b.release()
+        semaphore_a.release()
 
 
 def test_bounded_semaphore_recovers_after_acquire_error(tmp_path):

@@ -1528,7 +1528,14 @@ def test_pidfilelock_reacquire_raises_when_sidecar_compromised(tmp_path):
         assert holder._inner_lock.fh is held_fh
         assert competitor.read_pid() == os.getpid()
     finally:
-        competitor.release()
+        # A compromised holder releases without touching the
+        # competitor's files (see the test below), and releasing it here
+        # keeps its sidecar from being closed by the garbage collector
+        # during some later test.
+        try:
+            holder.release()
+        finally:
+            competitor.release()
 
 
 @posix_sidecar_only
