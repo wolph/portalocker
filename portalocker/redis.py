@@ -1370,6 +1370,32 @@ def _register_twin(twin: RedisLock, restored: dict[str, typing.Any]) -> None:
             utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
 
 
+def _next_probe_frame(
+    pubsub: redis.client.PubSub,
+    grace: float,
+    replies_missing: bool,
+) -> dict[str, typing.Any] | None:
+    """Read the next buffered frame of a probe, with a grace wait.
+
+    When the buffer is empty but the next reply may be in flight, one
+    short real wait collects it in this pass. Once every expected reply
+    is in, nothing is waited for: a longer probe is a wider window for a
+    waiter that backs off to make it inconclusive.
+
+    Args:
+        pubsub: The response subscription of the probe.
+        grace: The longest wait for a reply in flight, zero for none.
+        replies_missing: Whether fewer replies than subscribers are in.
+
+    Returns:
+        The next frame, or `None` when there is none.
+    """
+    message: dict[str, typing.Any] | None = _read_frame(pubsub, 0)
+    if message is None and grace > 0 and replies_missing:
+        message = _read_frame(pubsub, grace)
+    return message
+
+
 class RedisLock(utils.LockBase['RedisLock']):
     """A Redis lock held by a pub/sub subscription.
 
@@ -3968,35 +3994,46 @@ class RedisLock(utils.LockBase['RedisLock']):
                 # flood is hiding behind the cap was never read.
                 trusted = False
                 break
-            if message.get('type') == 'message':
-                legacy_index: int = sum(
-                    holder.legacy for holder in holders.values()
+            if message.get('type') == 'message' and not (
+                self._record_probe_reply(
+                    holders, message, expected_subscribers
                 )
-                holder_record: RedisLockHolder = self._parse_lock_response(
-                    message.get('data'),
-                    legacy_index,
-                )
-                if not self._reply_is_consistent(holders, holder_record):
-                    trusted = False
-                holders[holder_record.holder_id] = holder_record
-                distinct: int = sum(
-                    not holder.legacy for holder in holders.values()
-                )
-                if distinct > expected_subscribers:
-                    trusted = False
-            message = _read_frame(pubsub, 0)
-            if (
-                message is None
-                and grace > 0
-                and len(holders) < expected_subscribers
             ):
-                # The buffer is empty but the next reply may be in
-                # flight, and one short real wait collects it in this
-                # pass. Once every expected reply is in, nothing is
-                # waited for: a longer probe is a wider window for a
-                # waiter that backs off to make it inconclusive.
-                message = _read_frame(pubsub, grace)
+                trusted = False
+            message = _next_probe_frame(
+                pubsub,
+                grace,
+                len(holders) < expected_subscribers,
+            )
         return trusted
+
+    def _record_probe_reply(
+        self,
+        holders: dict[str, RedisLockHolder],
+        message: dict[str, typing.Any],
+        expected_subscribers: int,
+    ) -> bool:
+        """Record one reply of a probe in `holders`.
+
+        Args:
+            holders: The replies so far by holder id, updated in place.
+            message: A ``message`` frame from the response channel.
+            expected_subscribers: The subscriber count of the probe.
+
+        Returns:
+            False when the reply contradicts an earlier one or brings
+            more distinct holders than there are subscribers, so the
+            probe cannot be trusted. True otherwise.
+        """
+        legacy_index: int = sum(holder.legacy for holder in holders.values())
+        holder_record: RedisLockHolder = self._parse_lock_response(
+            message.get('data'),
+            legacy_index,
+        )
+        consistent: bool = self._reply_is_consistent(holders, holder_record)
+        holders[holder_record.holder_id] = holder_record
+        distinct: int = sum(not holder.legacy for holder in holders.values())
+        return consistent and distinct <= expected_subscribers
 
     def _reply_is_consistent(
         self,
