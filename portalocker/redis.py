@@ -1326,6 +1326,50 @@ class PubSubWorkerThread(redis.client.PubSubWorkerThread):
         pubsub.close()
 
 
+def _replace_restored_values(
+    twin: RedisLock,
+    restored: dict[str, typing.Any],
+    fresh: dict[str, typing.Any],
+) -> None:
+    """Replace the per-holder values a restored twin carried over.
+
+    Only names the twin already has are touched, in its instance
+    dictionary or in a filled slot.
+
+    Args:
+        twin: The restored lock.
+        restored: The instance dictionary of `twin`.
+        fresh: The replacement value per name.
+    """
+    slots: frozenset[str] = frozenset(_slot_names(type(twin)))
+    for name, value in fresh.items():
+        if name in restored:
+            restored[name] = value
+        elif name in slots and _slot_is_filled(twin, name):
+            # Stored through the slot itself, past a subclass's
+            # ``__setattr__``, like the dictionary entries above.
+            object.__setattr__(twin, name, value)
+
+
+def _register_twin(twin: RedisLock, restored: dict[str, typing.Any]) -> None:
+    """Register a restored twin for the fork hook, when it can be.
+
+    The fork hook reads both Python locks of every registered lock, so a
+    twin without them stays unregistered, as a lock restored without the
+    constructor was in 4.4.2. The registry is a set, and a class that
+    defines ``__eq__`` without ``__hash__`` cannot be put in one. Its
+    twin stays unregistered as well, like every copy was in 4.4.2,
+    instead of failing the copy on the `TypeError` of the hash.
+
+    Args:
+        twin: The restored lock.
+        restored: The instance dictionary of `twin`.
+    """
+    if '_state_lock' in restored and '_mode_lock' in restored:
+        with contextlib.suppress(TypeError):
+            utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+
+
 class RedisLock(utils.LockBase['RedisLock']):
     """A Redis lock held by a pub/sub subscription.
 
@@ -1869,30 +1913,14 @@ class RedisLock(utils.LockBase['RedisLock']):
             '_state_lock': threading.RLock(),
             '_mode_lock': threading.Lock(),
         }
-        slots: frozenset[str] = frozenset(_slot_names(type(twin)))
-        for name, value in fresh.items():
-            if name in restored:
-                restored[name] = value
-            elif name in slots and _slot_is_filled(twin, name):
-                # Stored through the slot itself, past a subclass's
-                # ``__setattr__``, like the dictionary entries above.
-                object.__setattr__(twin, name, value)
+        _replace_restored_values(twin, restored, fresh)
         if (
             self.close_connection
             and 'connection' in restored
             and restored['connection'] is self.connection
         ):
             restored['connection'] = None
-        # The fork hook reads both Python locks of every registered
-        # lock, so a twin without them stays unregistered, as a lock
-        # restored without the constructor was in 4.4.2. The registry is
-        # a set, and a class that defines ``__eq__`` without
-        # ``__hash__`` cannot be put in one. Its twin stays unregistered
-        # as well, like every copy was in 4.4.2, instead of failing the
-        # copy on the `TypeError` of the hash.
-        if '_state_lock' in restored and '_mode_lock' in restored:
-            with contextlib.suppress(TypeError):
-                utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+        _register_twin(twin, restored)
 
     @_default_reduce_path_only
     def __copy__(self) -> RedisLock:
