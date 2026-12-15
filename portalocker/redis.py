@@ -1326,6 +1326,76 @@ class PubSubWorkerThread(redis.client.PubSubWorkerThread):
         pubsub.close()
 
 
+def _replace_restored_values(
+    twin: RedisLock,
+    restored: dict[str, typing.Any],
+    fresh: dict[str, typing.Any],
+) -> None:
+    """Replace the per-holder values a restored twin carried over.
+
+    Only names the twin already has are touched, in its instance
+    dictionary or in a filled slot.
+
+    Args:
+        twin: The restored lock.
+        restored: The instance dictionary of `twin`.
+        fresh: The replacement value per name.
+    """
+    slots: frozenset[str] = frozenset(_slot_names(type(twin)))
+    for name, value in fresh.items():
+        if name in restored:
+            restored[name] = value
+        elif name in slots and _slot_is_filled(twin, name):
+            # Stored through the slot itself, past a subclass's
+            # ``__setattr__``, like the dictionary entries above.
+            object.__setattr__(twin, name, value)
+
+
+def _register_twin(twin: RedisLock, restored: dict[str, typing.Any]) -> None:
+    """Register a restored twin for the fork hook, when it can be.
+
+    The fork hook reads both Python locks of every registered lock, so a
+    twin without them stays unregistered, as a lock restored without the
+    constructor was in 4.4.2. The registry is a set, and a class that
+    defines ``__eq__`` without ``__hash__`` cannot be put in one. Its
+    twin stays unregistered as well, like every copy was in 4.4.2,
+    instead of failing the copy on the `TypeError` of the hash.
+
+    Args:
+        twin: The restored lock.
+        restored: The instance dictionary of `twin`.
+    """
+    if '_state_lock' in restored and '_mode_lock' in restored:
+        with contextlib.suppress(TypeError):
+            utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+
+
+def _next_probe_frame(
+    pubsub: redis.client.PubSub,
+    grace: float,
+    replies_missing: bool,
+) -> dict[str, typing.Any] | None:
+    """Read the next buffered frame of a probe, with a grace wait.
+
+    When the buffer is empty but the next reply may be in flight, one
+    short real wait collects it in this pass. Once every expected reply
+    is in, nothing is waited for: a longer probe is a wider window for a
+    waiter that backs off to make it inconclusive.
+
+    Args:
+        pubsub: The response subscription of the probe.
+        grace: The longest wait for a reply in flight, zero for none.
+        replies_missing: Whether fewer replies than subscribers are in.
+
+    Returns:
+        The next frame, or `None` when there is none.
+    """
+    message: dict[str, typing.Any] | None = _read_frame(pubsub, 0)
+    if message is None and grace > 0 and replies_missing:
+        message = _read_frame(pubsub, grace)
+    return message
+
+
 class RedisLock(utils.LockBase['RedisLock']):
     """A Redis lock held by a pub/sub subscription.
 
@@ -1869,30 +1939,14 @@ class RedisLock(utils.LockBase['RedisLock']):
             '_state_lock': threading.RLock(),
             '_mode_lock': threading.Lock(),
         }
-        slots: frozenset[str] = frozenset(_slot_names(type(twin)))
-        for name, value in fresh.items():
-            if name in restored:
-                restored[name] = value
-            elif name in slots and _slot_is_filled(twin, name):
-                # Stored through the slot itself, past a subclass's
-                # ``__setattr__``, like the dictionary entries above.
-                object.__setattr__(twin, name, value)
+        _replace_restored_values(twin, restored, fresh)
         if (
             self.close_connection
             and 'connection' in restored
             and restored['connection'] is self.connection
         ):
             restored['connection'] = None
-        # The fork hook reads both Python locks of every registered
-        # lock, so a twin without them stays unregistered, as a lock
-        # restored without the constructor was in 4.4.2. The registry is
-        # a set, and a class that defines ``__eq__`` without
-        # ``__hash__`` cannot be put in one. Its twin stays unregistered
-        # as well, like every copy was in 4.4.2, instead of failing the
-        # copy on the `TypeError` of the hash.
-        if '_state_lock' in restored and '_mode_lock' in restored:
-            with contextlib.suppress(TypeError):
-                utils._live_locks.add(twin)  # pyright: ignore[reportPrivateUsage]
+        _register_twin(twin, restored)
 
     @_default_reduce_path_only
     def __copy__(self) -> RedisLock:
@@ -3940,35 +3994,46 @@ class RedisLock(utils.LockBase['RedisLock']):
                 # flood is hiding behind the cap was never read.
                 trusted = False
                 break
-            if message.get('type') == 'message':
-                legacy_index: int = sum(
-                    holder.legacy for holder in holders.values()
+            if message.get('type') == 'message' and not (
+                self._record_probe_reply(
+                    holders, message, expected_subscribers
                 )
-                holder_record: RedisLockHolder = self._parse_lock_response(
-                    message.get('data'),
-                    legacy_index,
-                )
-                if not self._reply_is_consistent(holders, holder_record):
-                    trusted = False
-                holders[holder_record.holder_id] = holder_record
-                distinct: int = sum(
-                    not holder.legacy for holder in holders.values()
-                )
-                if distinct > expected_subscribers:
-                    trusted = False
-            message = _read_frame(pubsub, 0)
-            if (
-                message is None
-                and grace > 0
-                and len(holders) < expected_subscribers
             ):
-                # The buffer is empty but the next reply may be in
-                # flight, and one short real wait collects it in this
-                # pass. Once every expected reply is in, nothing is
-                # waited for: a longer probe is a wider window for a
-                # waiter that backs off to make it inconclusive.
-                message = _read_frame(pubsub, grace)
+                trusted = False
+            message = _next_probe_frame(
+                pubsub,
+                grace,
+                len(holders) < expected_subscribers,
+            )
         return trusted
+
+    def _record_probe_reply(
+        self,
+        holders: dict[str, RedisLockHolder],
+        message: dict[str, typing.Any],
+        expected_subscribers: int,
+    ) -> bool:
+        """Record one reply of a probe in `holders`.
+
+        Args:
+            holders: The replies so far by holder id, updated in place.
+            message: A ``message`` frame from the response channel.
+            expected_subscribers: The subscriber count of the probe.
+
+        Returns:
+            False when the reply contradicts an earlier one or brings
+            more distinct holders than there are subscribers, so the
+            probe cannot be trusted. True otherwise.
+        """
+        legacy_index: int = sum(holder.legacy for holder in holders.values())
+        holder_record: RedisLockHolder = self._parse_lock_response(
+            message.get('data'),
+            legacy_index,
+        )
+        consistent: bool = self._reply_is_consistent(holders, holder_record)
+        holders[holder_record.holder_id] = holder_record
+        distinct: int = sum(not holder.legacy for holder in holders.values())
+        return consistent and distinct <= expected_subscribers
 
     def _reply_is_consistent(
         self,
@@ -4546,44 +4611,89 @@ class RedisLock(utils.LockBase['RedisLock']):
             AlreadyLocked: `fail_when_locked` was set and a conclusive
                 probe showed the channel actually held.
         """
-        if holders is not None and self._holders_are_compatible(holders):
-            return True
-
-        if holders is not None and self.flags == constants.LockFlags.EXCLUSIVE:
-            resolution: bool | None = self._resolve_exclusive_writer(
+        if holders is not None:
+            resolution: bool | None = self._resolve_conclusive(
                 holders,
                 fail_when_locked,
             )
             if resolution is not None:
                 return resolution
-
-        if holders is None and self.writer_elected:
+        elif self.writer_elected or self._ask_departure_retry():
             return False
+        return self._give_up(holders, fail_when_locked)
 
-        if (
-            holders is None
-            and self._probe_saw_departure
-            and self._departure_retries > 0
-        ):
-            # Somebody left while the probe ran. Under contention that is
-            # mostly a waiter backing off: its worker stays subscribed
-            # until its poll returns, and the ping of this probe is what
-            # wakes it, so it leaves inside the count bracket. A holder
-            # that released looks the same. Backing off as well would
-            # let two waiters spoil each other's probes until both time
-            # out. The count only went down, so the subscription stays
-            # for a probe at once, which `_acquire_attempt` runs without
-            # sleeping. Staying across a sleep would let a slow waiter
-            # hold its pending record against everybody who arrives.
-            self._probe_saw_departure = False
-            self._departure_retries -= 1
-            self._retry_at_once = True
+    def _resolve_conclusive(
+        self,
+        holders: list[RedisLockHolder],
+        fail_when_locked: bool,
+    ) -> bool | None:
+        """Resolve a conclusive probe, or leave it to the give-up branch.
+
+        Args:
+            holders: The holders of a conclusive probe.
+            fail_when_locked: Forwarded to `_resolve_exclusive_writer`.
+
+        Returns:
+            True when the holders are compatible or the election let this
+            writer in, False when the writer waits on, and `None` when
+            the probe falls through to `_give_up`.
+
+        Raises:
+            AlreadyLocked: Propagated from `_resolve_exclusive_writer`.
+        """
+        if self._holders_are_compatible(holders):
+            return True
+        if self.flags == constants.LockFlags.EXCLUSIVE:
+            return self._resolve_exclusive_writer(holders, fail_when_locked)
+        return None
+
+    def _ask_departure_retry(self) -> bool:
+        """Ask for a probe at once after a departure, while retries last.
+
+        Somebody left while the probe ran. Under contention that is
+        mostly a waiter backing off: its worker stays subscribed until
+        its poll returns, and the ping of this probe is what wakes it, so
+        it leaves inside the count bracket. A holder that released looks
+        the same. Backing off as well would let two waiters spoil each
+        other's probes until both time out. The count only went down, so
+        the subscription stays for a probe at once, which
+        `_acquire_attempt` runs without sleeping. Staying across a sleep
+        would let a slow waiter hold its pending record against
+        everybody who arrives.
+
+        Returns:
+            True when a retry was asked for through `_retry_at_once`,
+            False when the probe saw no departure or no retries are left.
+        """
+        if not self._probe_saw_departure or self._departure_retries <= 0:
             return False
+        self._probe_saw_departure = False
+        self._departure_retries -= 1
+        self._retry_at_once = True
+        return True
 
+    def _give_up(
+        self,
+        holders: list[RedisLockHolder] | None,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Back off, and raise when a conclusive probe showed contention.
+
+        Args:
+            holders: The holders of the probe, or `None` when it was
+                inconclusive.
+            fail_when_locked: Raise `AlreadyLocked` after a full release
+                when the probe was conclusive.
+
+        Returns:
+            False, so the caller retries.
+
+        Raises:
+            AlreadyLocked: `fail_when_locked` was set and the probe was
+                conclusive.
+        """
         self._back_off_unelected()
-        if fail_when_locked:
-            if holders is None:
-                return False
+        if fail_when_locked and holders is not None:
             self.release()
             raise exceptions.AlreadyLocked()
         return False
@@ -4928,9 +5038,7 @@ class RedisLock(utils.LockBase['RedisLock']):
                 retries -= 1
                 after_departure = True
                 continue
-            if after_departure and all(
-                holder.holder_id != self.holder_id for holder in holders
-            ):
+            if after_departure and self._lacks_own_reply(holders):
                 logger.debug(
                     'Redis lock %s confirm probe lacks its own reply',
                     self.holder_id,
@@ -5322,67 +5430,140 @@ class RedisLock(utils.LockBase['RedisLock']):
             self.mode.value,
             subscribers,
         )
+        if not self._take_or_resolve(
+            connection,
+            subscribers,
+            fail_when_locked,
+        ):
+            return False
+        if self.flags == constants.LockFlags.EXCLUSIVE and not (
+            self._grant_exclusive(connection, fail_when_locked)
+        ):
+            return False
+        return self._confirm_or_abandon()
+
+    def _take_or_resolve(
+        self,
+        connection: redis.client.Redis,
+        subscribers: int,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Take the uncontended fast path, or probe and resolve.
+
+        A count of one outside a retry after a departure is this lock
+        alone: an exclusive lock promotes itself and a shared one joins
+        without probing. Any other count is probed and handed to
+        `_resolve_lock_holders`. A retry after a departure always probes,
+        and its probe decides nothing without this lock's own reply (see
+        `_probe_with_departure_retries`).
+
+        Args:
+            connection: The command connection of this acquisition.
+            subscribers: The subscriber count `_probe_and_decide` took.
+            fail_when_locked: Forwarded to `_resolve_lock_holders`.
+
+        Returns:
+            True when the attempt may go on to its confirms, False when
+            it failed.
+
+        Raises:
+            AlreadyLocked: Propagated from `_resolve_lock_holders`.
+        """
         if subscribers == 1 and not self._departure_retry_running:
             if self.flags == constants.LockFlags.EXCLUSIVE:
                 with self._mode_lock:
                     self.mode = RedisLockMode.EXCLUSIVE
-        else:
-            holders: list[RedisLockHolder] | None = self._collect_lock_holders(
-                connection,
-                subscribers,
-                self.unavailable_timeout,
-            )
+            return True
+        holders: list[RedisLockHolder] | None = self._collect_lock_holders(
+            connection,
+            subscribers,
+            self.unavailable_timeout,
+        )
+        logger.debug(
+            'Redis lock %s observed holders=%r',
+            self.holder_id,
+            holders,
+        )
+        if self._departure_retry_running and self._lacks_own_reply(holders):
+            # The departure that led to this retry can have been this
+            # lock's own subscription, and then the count is the
+            # rival's alone. A probe without this lock's own reply
+            # decides nothing for it, so it backs off.
             logger.debug(
-                'Redis lock %s observed holders=%r',
+                'Redis lock %s retried probe lacks its own reply',
                 self.holder_id,
-                holders,
             )
-            if (
-                self._departure_retry_running
-                and holders is not None
-                and all(
-                    holder.holder_id != self.holder_id for holder in holders
-                )
-            ):
-                # The departure that led to this retry can have been this
-                # lock's own subscription, and then the count is the
-                # rival's alone. A probe without this lock's own reply
-                # decides nothing for it, so it backs off.
-                logger.debug(
-                    'Redis lock %s retried probe lacks its own reply',
-                    self.holder_id,
-                )
-                holders = None
-            if not self._resolve_lock_holders(holders, fail_when_locked):
-                return False
-        if self.flags == constants.LockFlags.EXCLUSIVE:
-            if not self._confirm_exclusive_promotion(
-                connection,
-                fail_when_locked,
-            ):
-                return False
-            self._draw_fence_token(connection)
-            try:
-                confirmed: bool = self._confirm_fenced_grant(connection)
-            except BaseException:
-                # The confirm waits for a reply, and an error out of
-                # that wait would leave `acquire` with the token of a
-                # grant that did not happen. A confirm that is refused
-                # gives the token up through `_abandon_failed_attempt`
-                # below, and one that raises gives it up here, before
-                # the error reaches a rollback. The clear is around the
-                # confirm and no wider: the rollback is a `release`,
-                # which keeps the token of a hold that was granted, and
-                # an error from anywhere else between the draw and the
-                # grant leaves the token as it did before the confirm
-                # existed.
-                with self._state_lock:
-                    self._fence_token = None
-                raise
-            if not confirmed:
-                self._abandon_failed_attempt()
-                return False
-        return self._confirm_or_abandon()
+            holders = None
+        return self._resolve_lock_holders(holders, fail_when_locked)
+
+    def _lacks_own_reply(
+        self,
+        holders: list[RedisLockHolder] | None,
+    ) -> bool:
+        """Whether a concluded probe has no reply from this lock.
+
+        Args:
+            holders: The holders of a probe, or `None` when the probe
+                was inconclusive.
+
+        Returns:
+            True when the probe concluded and none of its holders is
+            this lock. An inconclusive probe lacks nothing here.
+        """
+        return holders is not None and all(
+            holder.holder_id != self.holder_id for holder in holders
+        )
+
+    def _grant_exclusive(
+        self,
+        connection: redis.client.Redis,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Confirm an exclusive promotion and draw its fencing token.
+
+        Runs `_confirm_exclusive_promotion`, then `_draw_fence_token` and
+        `_confirm_fenced_grant`. A refused fenced confirm abandons the
+        attempt through `_abandon_failed_attempt`.
+
+        Args:
+            connection: The command connection of this acquisition.
+            fail_when_locked: Forwarded to the confirm probe's demotion.
+
+        Returns:
+            True when the promotion stands, False when the attempt
+            failed.
+
+        Raises:
+            AlreadyLocked: Propagated from a `fail_when_locked` confirm
+                demotion.
+        """
+        if not self._confirm_exclusive_promotion(
+            connection,
+            fail_when_locked,
+        ):
+            return False
+        self._draw_fence_token(connection)
+        try:
+            confirmed: bool = self._confirm_fenced_grant(connection)
+        except BaseException:
+            # The confirm waits for a reply, and an error out of
+            # that wait would leave `acquire` with the token of a
+            # grant that did not happen. A confirm that is refused
+            # gives the token up through `_abandon_failed_attempt`
+            # below, and one that raises gives it up here, before
+            # the error reaches a rollback. The clear is around the
+            # confirm and no wider: the rollback is a `release`,
+            # which keeps the token of a hold that was granted, and
+            # an error from anywhere else between the draw and the
+            # grant leaves the token as it did before the confirm
+            # existed.
+            with self._state_lock:
+                self._fence_token = None
+            raise
+        if not confirmed:
+            self._abandon_failed_attempt()
+            return False
+        return True
 
     def _confirm_fenced_grant(self, connection: redis.client.Redis) -> bool:
         """Prove the subscription outlived the token draw, or give up.

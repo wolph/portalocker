@@ -3760,67 +3760,86 @@ class BoundedSemaphore(LockBase['Lock | None']):
         """
         if self.lock is not None:
             raise exceptions.LockException('Already locked')
-        # Only the private default is created and kept private: the one
-        # this instance picked itself, or the one the library would pick
-        # right now. The second covers a twin that a subclass rebuilt
-        # with `directory=self.directory`, which got the default as an
-        # argument and would find it missing. `portalocker-<uid>` is the
-        # library's own name, so whoever names it gets the same private
-        # directory. Any other directory, assigned after construction
-        # included, belongs to the caller and is used as it is. A
-        # subclass that skipped the base constructor has no default of
-        # its own. Outside POSIX the default is the temporary directory
-        # itself and `_ensure_private_directory` does nothing.
+        self._prepare_directory()
+        # `any` stops at the first slot taken.
+        return any(self._take_slot(filename) for filename in filenames)
+
+    def _prepare_directory(self) -> None:
+        """Create the private default directory when this lock uses it.
+
+        Only the private default is created and kept private: the one
+        this instance picked itself, or the one the library would pick
+        right now. The second covers a twin that a subclass rebuilt with
+        `directory=self.directory`, which got the default as an argument
+        and would find it missing. `portalocker-<uid>` is the library's
+        own name, so whoever names it gets the same private directory.
+        Any other directory, assigned after construction included,
+        belongs to the caller and is used as it is. A subclass that
+        skipped the base constructor has no default of its own. Outside
+        POSIX the default is the temporary directory itself and
+        `_ensure_private_directory` does nothing.
+        """
         default: str | None = getattr(self, '_default_directory', None)
         if (
             default is not None and self.directory == default
         ) or self.directory == _default_semaphore_directory():
             _ensure_private_directory(self.directory)
-        filename: Filename
-        for filename in filenames:
-            logger.debug('trying lock for %r', filename)
-            lock = Lock(filename, fail_when_locked=True)
-            # Only record the lock once it is actually held, and only
-            # when no other thread published a slot meanwhile. Any
-            # non-contention failure (e.g. a missing directory raising
-            # `FileNotFoundError` from the underlying `open`) propagates
-            # with `lock` still unset, so the instance stays usable.
-            published: bool = False
-            try:
-                try:
-                    lock.acquire()
-                except exceptions.AlreadyLocked:
-                    # Taken by someone else; try the next candidate file.
-                    continue
-                with self._own_state_lock():
-                    if self.lock is None:
-                        self.lock = lock
-                        published = True
-            except BaseException:
-                # An interrupt after the slot lock succeeded must not
-                # strand the OS lock on a traceback-pinned local, where
-                # refcounting would never free it. When it landed after
-                # the publication, un-publish first - guarded by
-                # identity, so a slot another thread published stays
-                # untouched - and give the slot back either way.
-                # `Lock.acquire` rolls its own failures back before
-                # raising, which makes the release below a no-op for
-                # interrupts landing inside the acquire itself.
-                with self._own_state_lock():
-                    if self.lock is lock:
-                        self.lock = None
-                lock.release()
-                raise
-            if published:
-                logger.debug('locked %r', filename)
-                return True
-            # Lost the publication race: another thread already holds a
-            # slot through this instance. Give the extra slot back and
-            # report the double acquire.
-            lock.release()
-            raise exceptions.LockException('Already locked')
 
-        return False
+    def _take_slot(self, filename: Filename) -> bool:
+        """Try to take the slot of one file and publish it.
+
+        Args:
+            filename: The lock file of the slot.
+
+        Returns:
+            True when the slot is held and published in `lock`, False
+            when somebody else holds it.
+
+        Raises:
+            LockException: Another thread published a slot through this
+                instance first. The extra slot is given back.
+        """
+        logger.debug('trying lock for %r', filename)
+        lock = Lock(filename, fail_when_locked=True)
+        # Only record the lock once it is actually held, and only
+        # when no other thread published a slot meanwhile. Any
+        # non-contention failure (e.g. a missing directory raising
+        # `FileNotFoundError` from the underlying `open`) propagates
+        # with `lock` still unset, so the instance stays usable.
+        published: bool = False
+        try:
+            try:
+                lock.acquire()
+            except exceptions.AlreadyLocked:
+                # Taken by someone else; try the next candidate file.
+                return False
+            with self._own_state_lock():
+                if self.lock is None:
+                    self.lock = lock
+                    published = True
+        except BaseException:
+            # An interrupt after the slot lock succeeded must not
+            # strand the OS lock on a traceback-pinned local, where
+            # refcounting would never free it. When it landed after
+            # the publication, un-publish first - guarded by
+            # identity, so a slot another thread published stays
+            # untouched - and give the slot back either way.
+            # `Lock.acquire` rolls its own failures back before
+            # raising, which makes the release below a no-op for
+            # interrupts landing inside the acquire itself.
+            with self._own_state_lock():
+                if self.lock is lock:
+                    self.lock = None
+            lock.release()
+            raise
+        if published:
+            logger.debug('locked %r', filename)
+            return True
+        # Lost the publication race: another thread already holds a
+        # slot through this instance. Give the extra slot back and
+        # report the double acquire.
+        lock.release()
+        raise exceptions.LockException('Already locked')
 
     def release(self) -> None:
         """Give the slot back, if this instance holds one.

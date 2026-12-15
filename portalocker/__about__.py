@@ -162,15 +162,37 @@ def _follow_value(line: str, depth: int, closing: str) -> tuple[int, str]:
         index += 1
         if char == '#':
             break
-        if char in '\'"':
-            closing = char * 3 if line.startswith(char * 2, index) else char
-            index += len(closing) - 1
-        elif char in '[{':
-            depth += 1
-        elif char in ']}' and depth:
-            depth -= 1
+        index, depth, closing = _scan_char(line, index, char, depth)
     # A single-line string ends with its line, closed or not.
     return depth, closing if len(closing) == 3 else ''
+
+
+def _scan_char(
+    line: str,
+    index: int,
+    char: str,
+    depth: int,
+) -> tuple[int, int, str]:
+    """Account for one character of a TOML value outside a string.
+
+    Args:
+        line: The line being scanned.
+        index: The position right after `char`.
+        char: The character to account for.
+        depth: The number of arrays and inline tables open before it.
+
+    Returns:
+        The position to scan on from, the depth after `char`, and the
+        delimiter of the string `char` opens, or an empty string.
+    """
+    if char in '\'"':
+        closing: str = char * 3 if line.startswith(char * 2, index) else char
+        return index + len(closing) - 1, depth, closing
+    if char in '[{':
+        return index, depth + 1, ''
+    if char in ']}' and depth:
+        return index, depth - 1, ''
+    return index, depth, ''
 
 
 def _read_pyproject_version(path: Path) -> str | None:
@@ -196,10 +218,26 @@ def _read_pyproject_version(path: Path) -> str | None:
     content: str | None = _read_prefix(path, _PYPROJECT_READ_LIMIT)
     if content is None:
         return None
+    values: dict[str, str | None] = _project_name_and_version(content)
+    if _normalise_name(values.get('name')) != _normalise_name(
+        __package_name__
+    ):
+        return None
+    return values.get('version')
 
+
+def _project_name_and_version(content: str) -> dict[str, str | None]:
+    """Collect ``name`` and ``version`` of the ``[project]`` table.
+
+    Args:
+        content: The text of a ``pyproject.toml`` file.
+
+    Returns:
+        The unquoted value of ``name`` and of ``version`` that the
+        ``[project]`` table sets, the last one where a key repeats.
+    """
+    values: dict[str, str | None] = {}
     in_project: bool = False
-    name: str | None = None
-    version: str | None = None
     depth: int = 0
     closing: str = ''
     for raw_line in content.splitlines():
@@ -218,13 +256,9 @@ def _read_pyproject_version(path: Path) -> str | None:
             continue
         key, _, value = line.partition('=')
         key = key.strip()
-        if key == 'name':
-            name = _unquote(value)
-        elif key == 'version':
-            version = _unquote(value)
-    if _normalise_name(name) != _normalise_name(__package_name__):
-        return None
-    return version
+        if key in ('name', 'version'):
+            values[key] = _unquote(value)
+    return values
 
 
 def get_version() -> str:
