@@ -97,6 +97,9 @@ def test_blocking_timeout(tmpdir, locker):
     lock = portalocker.Lock(tmpfile, 'a+', flags=flags)
     with pytest.warns(UserWarning):
         lock.acquire(timeout=5)
+    # Released here and not by the garbage collector, which on PyPy
+    # closes the file during some later test and fails that one.
+    lock.release()
 
 
 @pytest.mark.parametrize('locker', LOCKERS, indirect=True)
