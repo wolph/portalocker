@@ -3332,6 +3332,14 @@ def test_redis_probe_drains_buffered_replies_from_many_holders(
             holder._start_subscription(holder.get_connection())
         prober._start_subscription(prober.get_connection())
         _wait_for_subscribers(prober, holder_count + 1)
+        # Every lock answers the ping on its own client, and the first
+        # command on a client opens its connection. redis-py 8 resolves
+        # the host while it does, which took more than the whole second
+        # of this probe now and then on macOS, so the holder answered
+        # late and was taken for silent. That happened on 4.4.2 as well.
+        # Opening each connection first leaves only the drain under test.
+        for lock in [*holders, prober]:
+            lock.get_connection().ping()
 
         probe: list[redis.RedisLockHolder] | None = (
             prober._collect_lock_holders(

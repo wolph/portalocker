@@ -1826,6 +1826,11 @@ _ATTRIBUTES_NEWER_THAN_4_4_2: frozenset[str] = frozenset(
         '_seen_ping_nonce',
         '_ping_handover',
         '_foreign_subscribers_warned',
+        '_probe_saw_departure',
+        '_departure_retries',
+        '_retry_at_once',
+        '_attempt_deadline',
+        '_departure_retry_running',
     }
 )
 #: The instance dictionary of a new 4.4.2 lock, by name. The first

@@ -179,6 +179,12 @@ _MAX_FRAME_CHARS = 4096
 #: that has already arrived is seen, but a flood of frames on the
 #: response channel must not keep it reading forever.
 _SURPLUS_DRAIN_FRAMES = 16
+#: Probes one attempt of `RedisLock.acquire` may run again at once, with
+#: the subscription kept, after a probe that a departing subscriber made
+#: inconclusive. Each lingering waiter that leaves costs one. When they
+#: are spent, the attempt backs off as before, so no unelected lock stays
+#: on the channel while it sleeps (see `RedisLock._resolve_lock_holders`).
+_DEPARTURE_RETRIES = 3
 #: Frames `RedisLock._await_self_check_frame` services from the held
 #: subscription per polling interval. One read per interval let a
 #: flood of pings on the channel queue the check's own ping behind the
@@ -1597,7 +1603,7 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: answer, so a child forked inside that snapshot would otherwise
     #: hang forever on its first `release`.
     _mode_lock: threading.Lock
-    # The four attributes below did not exist in 4.4.2. Each has a class
+    # The nine attributes below did not exist in 4.4.2. Each has a class
     # level default, so an instance that never ran this constructor (a
     # subclass restoring a saved instance dictionary in `__setstate__`,
     # as it could in 4.4.2) reads the idle value instead of raising
@@ -1618,6 +1624,22 @@ class RedisLock(utils.LockBase['RedisLock']):
     #: Whether this acquire already warned about a silent foreign
     #: subscriber. See `_warn_foreign_subscribers`.
     _foreign_subscribers_warned: bool = False
+    #: Whether the last probe ended inconclusive because the subscriber
+    #: count dropped after its ping went out. A drop seen by the count
+    #: check before the ping is not recorded. See `_resolve_lock_holders`.
+    _probe_saw_departure: bool = False
+    #: Probes the current attempt may still run again at once after a
+    #: departure. Zero outside `_acquire_attempt`.
+    _departure_retries: int = 0
+    #: Set by `_resolve_lock_holders` when the attempt should probe again
+    #: at once instead of backing off. See `_acquire_attempt`.
+    _retry_at_once: bool = False
+    #: The deadline of the `acquire` in progress, or `None` outside one.
+    #: See `_acquire_attempt`.
+    _attempt_deadline: float | None = None
+    #: Whether `_probe_and_decide` runs as a retry after a departure. See
+    #: `_probe_with_departure_retries`.
+    _departure_retry_running: bool = False
 
     DEFAULT_REDIS_KWARGS: typing.ClassVar[dict[str, typing.Any]] = dict(
         health_check_interval=10,
@@ -1727,6 +1749,11 @@ class RedisLock(utils.LockBase['RedisLock']):
         self._seen_ping_nonce = None
         self._ping_handover = None
         self._foreign_subscribers_warned = False
+        self._probe_saw_departure = False
+        self._departure_retries = 0
+        self._retry_at_once = False
+        self._attempt_deadline = None
+        self._departure_retry_running = False
         # Guards every `mode` and `writer_elected` transition made once
         # a subscription can exist. Only the constructor runs strictly
         # before any worker thread, so only these two assignments above
@@ -4081,6 +4108,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             The holders that answered, or `None` when the probe was
             inconclusive.
         """
+        self._probe_saw_departure = False
         response_channel: str = f'{self.channel}-{uuid.uuid4().hex}'
         check_interval: float = min(self.thread_sleep_time, timeout / 10)
         pubsub: redis.client.PubSub = self._get_pubsub(
@@ -4137,10 +4165,9 @@ class RedisLock(utils.LockBase['RedisLock']):
                 # purpose: a changed count is churn, not a crashed
                 # holder, and reaping is only safe when the count held
                 # steady while a subscriber stayed silent.
-                if (
-                    self._get_subscriber_count(connection)
-                    != expected_subscribers
-                ):
+                moved_to: int = self._get_subscriber_count(connection)
+                if moved_to != expected_subscribers:
+                    self._probe_saw_departure = moved_to < expected_subscribers
                     return None
 
             return self._conclude_probe(
@@ -4186,6 +4213,9 @@ class RedisLock(utils.LockBase['RedisLock']):
             current_subscribers,
         )
         if current_subscribers != expected_subscribers:
+            self._probe_saw_departure = (
+                current_subscribers < expected_subscribers
+            )
             return None
         if len(holders) < expected_subscribers:
             if reap:
@@ -4467,9 +4497,24 @@ class RedisLock(utils.LockBase['RedisLock']):
           drop its pending record over a single noisy probe. Doing so
           would let new readers in and could forfeit an election it had
           already won, since `release` clears `writer_elected`.
+        - **Inconclusive probe because somebody left**: while the attempt
+          has retries left, the subscription is kept and
+          `_acquire_attempt` probes again at once, without sleeping. The
+          one who left can be a holder that released, but under
+          contention it is mostly a waiter backing off, whose worker
+          answered this probe's ping and then dropped its subscription
+          inside the count bracket. Backing off in turn let two waiters
+          spoil each other's probes until both timed out with the
+          channel free. This holds for readers and writers alike. The
+          retry probes in full and needs this lock's own reply, since the
+          one that left can be this lock's own subscription (see
+          `_probe_with_departure_retries`). With the retries spent this
+          falls through to the branch below.
         - **Anything else**: somebody incompatible is there, the
           election was lost or forfeited, or the probe was inconclusive
-          for an unelected lock. The subscription is dropped before
+          for an unelected lock for another reason (an arrival, a count
+          that moved before the ping, a silent subscriber) or after the
+          retries for a departure. The subscription is dropped before
           retrying (`_unsubscribe`, which keeps the connection for the
           next attempt). That unsubscribe is the point rather than a
           detail: a waiter that stayed subscribed would keep inflating
@@ -4515,16 +4560,47 @@ class RedisLock(utils.LockBase['RedisLock']):
         if holders is None and self.writer_elected:
             return False
 
-        with self._mode_lock:
-            self.writer_elected = False
-        self._unsubscribe()
-        logger.debug('Redis lock %s unsubscribed to retry', self.holder_id)
+        if (
+            holders is None
+            and self._probe_saw_departure
+            and self._departure_retries > 0
+        ):
+            # Somebody left while the probe ran. Under contention that is
+            # mostly a waiter backing off: its worker stays subscribed
+            # until its poll returns, and the ping of this probe is what
+            # wakes it, so it leaves inside the count bracket. A holder
+            # that released looks the same. Backing off as well would
+            # let two waiters spoil each other's probes until both time
+            # out. The count only went down, so the subscription stays
+            # for a probe at once, which `_acquire_attempt` runs without
+            # sleeping. Staying across a sleep would let a slow waiter
+            # hold its pending record against everybody who arrives.
+            self._probe_saw_departure = False
+            self._departure_retries -= 1
+            self._retry_at_once = True
+            return False
+
+        self._back_off_unelected()
         if fail_when_locked:
             if holders is None:
                 return False
             self.release()
             raise exceptions.AlreadyLocked()
         return False
+
+    def _back_off_unelected(self) -> None:
+        """Drop the subscription of a lock that is not elected, to retry.
+
+        The give-up branch of `_resolve_lock_holders`, and the end of a
+        probe that `_acquire_attempt` could not run again at once. A
+        waiter that stayed subscribed between attempts would keep
+        inflating the count everybody else's probe has to match, and its
+        pending record would keep newcomers out while it sleeps.
+        """
+        with self._mode_lock:
+            self.writer_elected = False
+        self._unsubscribe()
+        logger.debug('Redis lock %s unsubscribed to retry', self.holder_id)
 
     def _resolve_exclusive_writer(
         self,
@@ -4725,18 +4801,22 @@ class RedisLock(utils.LockBase['RedisLock']):
         each see the other and resolve deterministically by holder id
         through `_confirm_probe_verdict`.
 
-        A subscriber count of one confirms without probing: ownership
-        *is* the subscription, so a rival that promoted is necessarily
-        still subscribed and counted, and being alone proves there is
-        nobody to conflict with. That single ``PUBSUB NUMSUB`` round
-        trip is the entire cost on the uncontended fast path, which is
-        why the confirm is unconditional rather than gated on a
-        count-moved heuristic: the recount is the heuristic, and unlike
-        one it is conclusive when it comes back one.
+        A subscriber count of one on the first count of a round
+        confirms without probing: ownership *is* the subscription, so a
+        rival that promoted is necessarily still subscribed and counted,
+        and while this lock's own subscription lives, the one counted is
+        this lock. That single ``PUBSUB NUMSUB`` round trip is the
+        entire cost on the uncontended fast path, which is why the
+        confirm is unconditional rather than gated on a count-moved
+        heuristic. A count of zero proves this lock's own subscription
+        is gone and never confirms.
 
         Inconclusive rounds (a churning count, a silent subscriber, an
         undecided lower-id peer) are retried within an
-        `unavailable_timeout` budget, never concluded from. A confirm
+        `unavailable_timeout` budget, never concluded from. A round
+        spoiled by a departure probes again at once, and that probe
+        needs this lock's own reply, since the one that left can be this
+        lock's own subscription (see `_confirm_round`). A confirm
         that cannot reach one clean round demotes when the budget runs
         out: giving up a promotion that could not be verified is the
         safe direction, and costs one attempt in `acquire`'s retry
@@ -4750,9 +4830,17 @@ class RedisLock(utils.LockBase['RedisLock']):
         "is my promotion consistent with everybody else", the state
         handshake asks "is my own subscription still alive". The caller
         runs them in that order, so a subscription dying mid-confirm is
-        still caught before `acquire` reports success.
+        caught before `acquire` reports success once the worker has
+        read the dead socket.
 
-        Two residues stay open, and they bound what "confirmed" means.
+        Three residues stay open, and they bound what "confirmed" means.
+        A subscription the server drops after the last probe or count
+        that saw it, and before the worker reads the dead socket, is
+        granted: the count of one is then the rival alone, or the
+        confirm probe had already concluded. `LOST` follows once the
+        worker reads the socket, about a millisecond later on a reset
+        and up to the socket timeout or health check on a silent
+        partition.
         Count-preserving churn can still hide a subscribed rival from a
         single conclusive probe, this one included, but only when a
         join lands in the instant between the probe's count pre-check
@@ -4779,17 +4867,75 @@ class RedisLock(utils.LockBase['RedisLock']):
             AlreadyLocked: `fail_when_locked` was set and the writer
                 demoted, raised after a full `release`.
         """
+        retries: int = _DEPARTURE_RETRIES
         for _ in self._timeout_generator(self.unavailable_timeout, None):
-            subscribers: int = self._get_subscriber_count(connection)
-            if subscribers <= 1:
+            verdict: _ConfirmVerdict
+            verdict, retries = self._confirm_round(connection, retries)
+            if verdict is _ConfirmVerdict.CONFIRMED:
                 return True
+            if verdict is _ConfirmVerdict.DEMOTE:
+                break
+        self._demote_unconfirmed_promotion(fail_when_locked)
+        return False
+
+    def _confirm_round(
+        self,
+        connection: redis.client.Redis,
+        retries: int,
+    ) -> tuple[_ConfirmVerdict, int]:
+        """Run one round of `_confirm_exclusive_promotion`.
+
+        A round counts the subscribers and probes them. A probe spoiled
+        by a departure is run again at once, at most `retries` times per
+        confirm, because a rival that backs off leaves inside the probe
+        its own worker just answered, and a confirm that waited a round
+        would meet the rival's next probe instead. The one that left can
+        also be this lock's own subscription, which the worker has not
+        noticed yet, so a probe run again takes no shortcut on a count of
+        one or less and counts only with this lock's own reply among the
+        answers. Without that reply the round is inconclusive, and the
+        wait for the next round gives the worker time to notice a dead
+        subscription, which `_confirm_held` then refuses. A count of zero
+        is inconclusive in every round, since it proves this lock's own
+        subscription is gone.
+
+        Args:
+            connection: The command connection to count and probe on.
+            retries: Immediate probes left for this confirm.
+
+        Returns:
+            The verdict of the round, `_ConfirmVerdict.RETRY` when it was
+            inconclusive, and the immediate probes left.
+        """
+        after_departure: bool = False
+        while True:
+            subscribers: int = self._get_subscriber_count(connection)
+            if subscribers < 1:
+                # This lock is subscribed, so a count of zero proves its
+                # own subscription is gone, whatever came before it.
+                return _ConfirmVerdict.RETRY, retries
+            if subscribers == 1 and not after_departure:
+                return _ConfirmVerdict.CONFIRMED, retries
             holders: list[RedisLockHolder] | None = self._collect_lock_holders(
                 connection,
                 subscribers,
                 self.unavailable_timeout,
             )
             if holders is None:
+                if not self._probe_saw_departure or retries <= 0:
+                    return _ConfirmVerdict.RETRY, retries
+                self._probe_saw_departure = False
+                retries -= 1
+                after_departure = True
                 continue
+            if after_departure and all(
+                holder.holder_id != self.holder_id for holder in holders
+            ):
+                logger.debug(
+                    'Redis lock %s confirm probe lacks its own reply',
+                    self.holder_id,
+                )
+                return _ConfirmVerdict.RETRY, retries
             verdict: _ConfirmVerdict = self._confirm_probe_verdict(holders)
             logger.debug(
                 'Redis lock %s confirm probe verdict=%s holders=%r',
@@ -4797,12 +4943,7 @@ class RedisLock(utils.LockBase['RedisLock']):
                 verdict.value,
                 holders,
             )
-            if verdict is _ConfirmVerdict.CONFIRMED:
-                return True
-            if verdict is _ConfirmVerdict.DEMOTE:
-                break
-        self._demote_unconfirmed_promotion(fail_when_locked)
-        return False
+            return verdict, retries
 
     def _demote_unconfirmed_promotion(self, fail_when_locked: bool) -> None:
         """Give up a promotion the confirm probe could not stand behind.
@@ -4978,6 +5119,9 @@ class RedisLock(utils.LockBase['RedisLock']):
         try:
             connection: redis.client.Redis = self.get_connection()
             deadline: float = time.monotonic() + effective_timeout
+            # Read by `_acquire_attempt`, which keeps the two-argument
+            # call that subclasses and tests of 4.4.2 replace.
+            self._attempt_deadline = deadline
             first_attempt: bool = True
             for _ in self._timeout_generator(
                 effective_timeout,
@@ -4996,6 +5140,8 @@ class RedisLock(utils.LockBase['RedisLock']):
             # covered by the probe's rollback.
             self._roll_back_terminal_acquire_failure()
             raise
+        finally:
+            self._attempt_deadline = None
 
         self.release()
         raise exceptions.AlreadyLocked()
@@ -5004,6 +5150,7 @@ class RedisLock(utils.LockBase['RedisLock']):
         self,
         connection: redis.client.Redis,
         fail_when_locked: bool,
+        deadline: float | None = None,
     ) -> bool:
         """Run one iteration of `acquire`'s retry loop.
 
@@ -5022,9 +5169,20 @@ class RedisLock(utils.LockBase['RedisLock']):
         `_resolve_lock_holders` excepted, which already released - runs
         a full `release` before propagating, interrupts included.
 
+        A probe that a departing subscriber made inconclusive is run
+        again at once, up to `_DEPARTURE_RETRIES` times, while the
+        deadline has not passed (see `_resolve_lock_holders`). A retry
+        that cannot run any more ends in the ordinary back-off, so the
+        lock never sleeps on the channel unelected. Without a deadline
+        nothing is retried, so ``acquire(timeout=0)`` stays one probe.
+
         Args:
             connection: The command connection of this acquisition.
             fail_when_locked: Forwarded to `_resolve_lock_holders`.
+            deadline: `time.monotonic` value after which no probe is run
+                again at once. `None` takes the deadline of the `acquire`
+                that runs this attempt, and outside one disables the
+                retry.
 
         Returns:
             True when the lock is now held and confirmed. False when
@@ -5045,8 +5203,14 @@ class RedisLock(utils.LockBase['RedisLock']):
             self._abandon_failed_attempt()
         if self.pubsub is None and not self._try_subscribe(connection):
             return False
+        if deadline is None:
+            deadline = self._attempt_deadline
         try:
-            return self._probe_and_decide(connection, fail_when_locked)
+            return self._probe_with_departure_retries(
+                connection,
+                fail_when_locked,
+                deadline,
+            )
         except exceptions.AlreadyLocked:
             # `_resolve_lock_holders` ran the terminal release before
             # raising; there is nothing left to roll back.
@@ -5065,6 +5229,56 @@ class RedisLock(utils.LockBase['RedisLock']):
                 return False
             self._roll_back_terminal_acquire_failure()
             raise
+
+    def _probe_with_departure_retries(
+        self,
+        connection: redis.client.Redis,
+        fail_when_locked: bool,
+        deadline: float | None,
+    ) -> bool:
+        """Run `_probe_and_decide`, again at once after a departure.
+
+        `_resolve_lock_holders` asks for a probe at once through
+        `_retry_at_once` and counts the retries down in
+        `_departure_retries`. A retry that the deadline does not allow
+        (or that has no deadline) ends in `_back_off_unelected`, so the
+        lock never sleeps on the channel unelected.
+
+        The departure can have been this lock's own subscription, which
+        the worker has not noticed yet. A retry therefore runs with
+        `_departure_retry_running` set: `_probe_and_decide` takes no fast
+        path on a count of one, which could be the rival's alone, and a
+        probe whose answers lack this lock's own reply decides nothing
+        and backs off.
+
+        Args:
+            connection: The command connection of this acquisition.
+            fail_when_locked: Forwarded to `_probe_and_decide`.
+            deadline: `time.monotonic` value after which no probe is run
+                again. `None` disables the retry.
+
+        Returns:
+            The outcome of the last `_probe_and_decide`.
+        """
+        self._departure_retries = _DEPARTURE_RETRIES
+        self._retry_at_once = False
+        try:
+            outcome: bool = self._probe_and_decide(
+                connection, fail_when_locked
+            )
+            while not outcome and self._retry_at_once:
+                self._retry_at_once = False
+                if deadline is None or time.monotonic() >= deadline:
+                    self._back_off_unelected()
+                    break
+                self._departure_retry_running = True
+                outcome = self._probe_and_decide(connection, fail_when_locked)
+                self._departure_retry_running = False
+        finally:
+            self._departure_retries = 0
+            self._retry_at_once = False
+            self._departure_retry_running = False
+        return outcome
 
     def _probe_and_decide(
         self,
@@ -5108,7 +5322,7 @@ class RedisLock(utils.LockBase['RedisLock']):
             self.mode.value,
             subscribers,
         )
-        if subscribers == 1:
+        if subscribers == 1 and not self._departure_retry_running:
             if self.flags == constants.LockFlags.EXCLUSIVE:
                 with self._mode_lock:
                     self.mode = RedisLockMode.EXCLUSIVE
@@ -5123,6 +5337,22 @@ class RedisLock(utils.LockBase['RedisLock']):
                 self.holder_id,
                 holders,
             )
+            if (
+                self._departure_retry_running
+                and holders is not None
+                and all(
+                    holder.holder_id != self.holder_id for holder in holders
+                )
+            ):
+                # The departure that led to this retry can have been this
+                # lock's own subscription, and then the count is the
+                # rival's alone. A probe without this lock's own reply
+                # decides nothing for it, so it backs off.
+                logger.debug(
+                    'Redis lock %s retried probe lacks its own reply',
+                    self.holder_id,
+                )
+                holders = None
             if not self._resolve_lock_holders(holders, fail_when_locked):
                 return False
         if self.flags == constants.LockFlags.EXCLUSIVE:
