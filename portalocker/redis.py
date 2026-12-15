@@ -4546,44 +4546,89 @@ class RedisLock(utils.LockBase['RedisLock']):
             AlreadyLocked: `fail_when_locked` was set and a conclusive
                 probe showed the channel actually held.
         """
-        if holders is not None and self._holders_are_compatible(holders):
-            return True
-
-        if holders is not None and self.flags == constants.LockFlags.EXCLUSIVE:
-            resolution: bool | None = self._resolve_exclusive_writer(
+        if holders is not None:
+            resolution: bool | None = self._resolve_conclusive(
                 holders,
                 fail_when_locked,
             )
             if resolution is not None:
                 return resolution
-
-        if holders is None and self.writer_elected:
+        elif self.writer_elected or self._ask_departure_retry():
             return False
+        return self._give_up(holders, fail_when_locked)
 
-        if (
-            holders is None
-            and self._probe_saw_departure
-            and self._departure_retries > 0
-        ):
-            # Somebody left while the probe ran. Under contention that is
-            # mostly a waiter backing off: its worker stays subscribed
-            # until its poll returns, and the ping of this probe is what
-            # wakes it, so it leaves inside the count bracket. A holder
-            # that released looks the same. Backing off as well would
-            # let two waiters spoil each other's probes until both time
-            # out. The count only went down, so the subscription stays
-            # for a probe at once, which `_acquire_attempt` runs without
-            # sleeping. Staying across a sleep would let a slow waiter
-            # hold its pending record against everybody who arrives.
-            self._probe_saw_departure = False
-            self._departure_retries -= 1
-            self._retry_at_once = True
+    def _resolve_conclusive(
+        self,
+        holders: list[RedisLockHolder],
+        fail_when_locked: bool,
+    ) -> bool | None:
+        """Resolve a conclusive probe, or leave it to the give-up branch.
+
+        Args:
+            holders: The holders of a conclusive probe.
+            fail_when_locked: Forwarded to `_resolve_exclusive_writer`.
+
+        Returns:
+            True when the holders are compatible or the election let this
+            writer in, False when the writer waits on, and `None` when
+            the probe falls through to `_give_up`.
+
+        Raises:
+            AlreadyLocked: Propagated from `_resolve_exclusive_writer`.
+        """
+        if self._holders_are_compatible(holders):
+            return True
+        if self.flags == constants.LockFlags.EXCLUSIVE:
+            return self._resolve_exclusive_writer(holders, fail_when_locked)
+        return None
+
+    def _ask_departure_retry(self) -> bool:
+        """Ask for a probe at once after a departure, while retries last.
+
+        Somebody left while the probe ran. Under contention that is
+        mostly a waiter backing off: its worker stays subscribed until
+        its poll returns, and the ping of this probe is what wakes it, so
+        it leaves inside the count bracket. A holder that released looks
+        the same. Backing off as well would let two waiters spoil each
+        other's probes until both time out. The count only went down, so
+        the subscription stays for a probe at once, which
+        `_acquire_attempt` runs without sleeping. Staying across a sleep
+        would let a slow waiter hold its pending record against
+        everybody who arrives.
+
+        Returns:
+            True when a retry was asked for through `_retry_at_once`,
+            False when the probe saw no departure or no retries are left.
+        """
+        if not self._probe_saw_departure or self._departure_retries <= 0:
             return False
+        self._probe_saw_departure = False
+        self._departure_retries -= 1
+        self._retry_at_once = True
+        return True
 
+    def _give_up(
+        self,
+        holders: list[RedisLockHolder] | None,
+        fail_when_locked: bool,
+    ) -> bool:
+        """Back off, and raise when a conclusive probe showed contention.
+
+        Args:
+            holders: The holders of the probe, or `None` when it was
+                inconclusive.
+            fail_when_locked: Raise `AlreadyLocked` after a full release
+                when the probe was conclusive.
+
+        Returns:
+            False, so the caller retries.
+
+        Raises:
+            AlreadyLocked: `fail_when_locked` was set and the probe was
+                conclusive.
+        """
         self._back_off_unelected()
-        if fail_when_locked:
-            if holders is None:
-                return False
+        if fail_when_locked and holders is not None:
             self.release()
             raise exceptions.AlreadyLocked()
         return False
