@@ -1,4 +1,4 @@
-Unreleased:
+4.5.0:
 
  * The default ``directory`` of ``BoundedSemaphore`` and
    ``NamedBoundedSemaphore`` is now a private per-user directory under
@@ -34,7 +34,13 @@ Unreleased:
    64 bytes. A symlink at the pid path is still followed. The temporary
    name is 32 bytes long whatever the pid file is called, so a pid file
    with a short name in a directory within 34 bytes of the path limit no
-   longer fits, and a name of 246 to 250 bytes now does.
+   longer fits, and a name of 246 to 250 bytes now does. This fixes
+   `GHSA-w39r-ch5m-2r69
+   <https://github.com/wolph/portalocker/security/advisories/GHSA-w39r-ch5m-2r69>`__,
+   in which a local user could plant a symlink at
+   the predictable temporary name and have the pid write truncate or
+   overwrite the file it points to, on 4.0.0 up to 4.4.2. Reported by
+   Remi Testa.
  * ``open_atomic`` publishes the inode it wrote, refuses with
    ``OSError(ESTALE)`` when its temporary name was swapped underneath
    it, and never leaves a swapped destination in place. The body has to
@@ -308,9 +314,13 @@ Unreleased:
    that refuses the assignment makes the copy fail. A subclass with its
    own ``__getstate__`` and no ``__setstate__`` is not covered by the
    ``TypeError`` for an acquired semaphore: its copy shares the open
-   filehandle and can release the original's slot.
+   filehandle and can release the original's slot. Reported and fixed
+   by Rupayon Haldar in `PR #156
+   <https://github.com/wolph/portalocker/pull/156>`__.
  * Private slot attributes declared by semaphore subclasses, including
-   inherited private slots, survive pickle and copy operations.
+   inherited private slots, survive pickle and copy operations. Fixed by
+   Rupayon Haldar in `PR #158
+   <https://github.com/wolph/portalocker/pull/158>`__.
  * ``PubSubWorkerThread.stop`` accepts the ``timeout`` argument that
    redis-py 8.2 added to the method it overrides. It returns without
    waiting for the thread, as before, whatever the value.
