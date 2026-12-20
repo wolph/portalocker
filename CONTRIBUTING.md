@@ -101,6 +101,15 @@ uvx --with tox-uv tox -e ruff-fix
 ```
 <!-- ppt-end: formatting -->
 
+Do not spend time on quote styles and docstring capitalisation. Ruff fixes
+those itself, and the autofix.ci app commits the result to your pull request
+branch, so a lint failure on a fixable rule is nobody's homework. Apply the
+same fixes locally with:
+
+```console
+uv run tox -e ruff-fix
+```
+
 What is left after the fixes is a real question, such as whether a
 `pytest.raises(match=...)` pattern was meant as a regular expression. Those
 still fail the build and want an answer rather than a rerun.
