@@ -370,3 +370,40 @@ def test_setstate_accepts_the_object_protocol_tuple(
     assert restored.name == 'protocol'
     assert restored.lock is None
     assert restored._state_lock is not original._state_lock
+
+
+class _TypedStatePairSemaphore(portalocker.BoundedSemaphore):
+    """A subclass returning a typed object-protocol state pair."""
+
+    __slots__ = ('extra',)
+
+    def __init__(self, *args: typing.Any, **kwargs: typing.Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.extra: str = 'spam'
+
+    def __getstate__(
+        self,
+    ) -> tuple[dict[str, typing.Any], dict[str, typing.Any]]:
+        mapping: dict[str, typing.Any] = dict(vars(self))
+        mapping.pop('_state_lock', None)
+        return mapping, {'extra': self.extra}
+
+
+@pytest.mark.parametrize('method', ['copy', 'deepcopy', 'pickle'])
+def test_subclass_getstate_allows_typed_state_pair_override(
+    tmp_path: pathlib.Path,
+    method: str,
+) -> None:
+    """A subclass ``__getstate__`` returning ``(state, slots)`` type-checks."""
+    original = _TypedStatePairSemaphore(
+        1,
+        name='typed-protocol',
+        directory=str(tmp_path),
+    )
+    restored = restore(original, method)
+
+    assert isinstance(restored, _TypedStatePairSemaphore)
+    assert restored.extra == 'spam'
+    assert restored.name == 'typed-protocol'
+    assert restored.lock is None
+    assert restored._state_lock is not original._state_lock
