@@ -3513,16 +3513,18 @@ class BoundedSemaphore(LockBase['Lock | None']):
                 stacklevel=2,
             )
 
-    def __getstate__(self) -> dict[str, typing.Any]:
+    def __getstate__(self) -> typing.Any:
         """Return configuration for transferring an unheld semaphore.
 
         The state is one flat dictionary with the slot values of a
         slotted subclass merged in, not the ``(dictionary, slot values)``
         pair ``object.__getstate__`` builds, so a subclass that calls
-        ``super().__getstate__()`` gets a dictionary. The local thread
-        lock is recreated by the recipient. A held slot cannot be
-        transferred: its open filehandle and ownership belong to the
-        instance that acquired it.
+        ``super().__getstate__()`` gets a dictionary. The return type is
+        annotated `typing.Any`, matching `__setstate__`, so subclasses can
+        override it with a ``(state, slots)`` pair or any custom pickle
+        state. The local thread lock is recreated by the recipient. A held
+        slot cannot be transferred: its open filehandle and ownership
+        belong to the instance that acquired it.
 
         Raises:
             TypeError: This semaphore currently holds a slot.
